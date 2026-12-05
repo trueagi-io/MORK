@@ -15,6 +15,9 @@ If you're looking for the MORK server, use the [server branch](https://github.co
 
 If you're looking for the MORK command line utility, run `cargo build --release` in `/kernel`; you'll need a nightly compiler `rustup toolchain install nightly`.
 
+Set `MORK_ACT_PATH` to an existing directory for named ACT files.
+The default is `/dev/shm` on Linux and the system temp directory on macOS and Windows.
+
 ## Tests
 `mork test` runs the CLI test suite. `differential/run.py --build` runs the data-driven
 `.mm2` corpus: every program goes through both query engines and the resulting spaces are

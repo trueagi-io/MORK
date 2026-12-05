@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 import zlib
@@ -48,9 +49,9 @@ class ConversionTests(unittest.TestCase):
         self.scratch = self.root / "sort runs"
         self.scratch.mkdir()
 
-    def invoke(self, *args, success=True):
+    def invoke(self, *args, success=True, env=None):
         result = subprocess.run(
-            [str(MORK), *map(str, args)], cwd=self.root,
+            [str(MORK), *map(str, args)], cwd=self.root, env=env,
             capture_output=True, text=True, timeout=60,
         )
         diagnostic = f"{result.args!r}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
@@ -507,25 +508,48 @@ class ConversionTests(unittest.TestCase):
         self.assertIn("unsupported run output format", result.stderr)
         self.assertEqual(output.read_bytes(), b"keep me")
 
-    @unittest.skipUnless(Path("/dev/shm").is_dir() and os.access("/dev/shm", os.W_OK),
-                         "mork ACT queries currently require writable /dev/shm")
     def test_streamed_act_is_queryable_on_disk(self):
-        # Resolve through the fixed ACT directory while keeping the ACT on the test filesystem.
-        act_directory = tempfile.TemporaryDirectory(prefix="mork-conversion-", dir="/dev/shm")
-        self.addCleanup(act_directory.cleanup)
-        act = self.root / "input.act"
-        alias = Path(act_directory.name) / "input.act"
-        alias.symlink_to(act)
-        name = alias.relative_to("/dev/shm").with_suffix("").as_posix()
+        directory = self.root / "ACT files"
+        directory.mkdir()
+        act = directory / "input.v1.act"
         source = self.root / "input.mm2"
         program = self.root / "query.mm2"
         output = self.root / "results.metta"
         source.write_text("(in 0 g0) (in 1 g1) (in 10 g10)")
         self.convert("mm2", "act", source, act)
-        program.write_text(f"(exec 0 (I (ACT {name} (in $x $y))) (, (found $x $y)))")
-        self.invoke("run", program, output, "--steps", "10")
+        program.write_text(
+            "(exec 0 (I (ACT input.v1 (in $x $y))) (O (ACT matches (found $x $y))))\n"
+            "(exec 1 (I (ACT matches (found $x $y))) (, (found $x $y)))"
+        )
+        self.invoke("run", program, output, "--steps", "10",
+                    env={**os.environ, "MORK_ACT_PATH": str(directory)})
+        self.assertTrue((directory / "matches.act").is_file())
         self.assertEqual(set(output.read_text().splitlines()),
                          {"(found 0 g0)", "(found 1 g1)", "(found 10 g10)"})
+
+    def test_named_act_sink_and_source_use_platform_default(self):
+        env = os.environ.copy()
+        env.pop("MORK_ACT_PATH", None)
+        if sys.platform.startswith("linux"):
+            base = Path("/dev/shm")
+            if not base.is_dir() or not os.access(base, os.W_OK):
+                self.skipTest("Linux default ACT directory is unavailable")
+        else:
+            base = self.scratch
+            env.update(TMPDIR=str(base), TMP=str(base), TEMP=str(base))
+
+        with tempfile.TemporaryDirectory(dir=base) as directory:
+            name = f"{Path(directory).name}/facts"
+            program = self.root / "roundtrip.mm2"
+            program.write_text(
+                "(seed a)\n"
+                f"(exec 0 (, (seed $x)) (O (ACT {name} (record $x))))\n"
+                f"(exec 1 (I (ACT {name} (record $x))) (, (found $x)))"
+            )
+            output = self.root / "result.mm2"
+            self.invoke("run", program, output, "--steps", "10", env=env)
+            self.assertTrue((Path(directory) / "facts.act").is_file())
+            self.assertIn("(found a)", output.read_text().splitlines())
 
 
 if __name__ == "__main__":

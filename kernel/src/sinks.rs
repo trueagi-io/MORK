@@ -30,7 +30,7 @@ use eval::EvalScope;
 use eval_ffi::{ExprSink, ExprSource};
 use mork_expr::macros::SerializableExpr;
 use crate::{expr, pure};
-use crate::space::ACT_PATH;
+use crate::space::act_path;
 
 #[derive(Eq, PartialEq, Debug)]
 pub enum WriteResourceRequest {
@@ -328,8 +328,9 @@ impl Sink for ACTSink {
     fn finalize<'w, 'a, 'k, It : Iterator<Item=WriteResource<'w, 'a, 'k>>>(&mut self, mut it: It) -> bool where 'a : 'w, 'k : 'w {
         trace!(target: "sink", "ACT finalizing");
         let _ = it.next().unwrap() else { unreachable!() };
-        pathmap::arena_compact::ArenaCompactTree::dump_from_zipper(
-            self.tmp.read_zipper(), |_v| 0, format!("{}{}.act", ACT_PATH, self.file)).map(|_tree| ());
+        let path = act_path(self.file);
+        pathmap::arena_compact::ArenaCompactTree::dump_from_zipper(self.tmp.read_zipper(), |_v| 0, &path)
+            .unwrap_or_else(|e| panic!("failed to write ACT {}: {e}", path.display()));
         true
     }
 }

@@ -7,9 +7,11 @@ use std::fs::File;
 use std::hint::unreachable_unchecked;
 use std::mem::MaybeUninit;
 use std::ops::{Coroutine, CoroutineState};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::ptr::{addr_of, null, null_mut, slice_from_raw_parts, slice_from_raw_parts_mut};
 use std::str::Utf8Error;
+use std::sync::LazyLock;
 use std::task::Poll;
 use std::time::Instant;
 use futures::StreamExt;
@@ -32,8 +34,20 @@ pub static mut transitions: usize = 0;
 pub static mut unifications: usize = 0;
 pub static mut writes: usize = 0;
 
-pub static ACT_PATH: &'static str = "/dev/shm/";
-// pub static ACT_PATH: &'static str = "/mnt/data/";
+/// Directory used by named ACT sources and sinks.
+pub static ACT_PATH: LazyLock<PathBuf> = LazyLock::new(|| {
+    match std::env::var_os("MORK_ACT_PATH").filter(|path| !path.is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None if cfg!(target_os = "linux") => PathBuf::from("/dev/shm"),
+        None => std::env::temp_dir(),
+    }
+});
+
+/// Resolve a resource name, appending the ACT suffix even when the name contains dots.
+pub fn act_path(name: &str) -> PathBuf {
+    // A leading separator in a resource name historically stayed relative to ACT_PATH.
+    ACT_PATH.join(format!("./{name}.act"))
+}
 
 /// The pattern's distinct variables as a synthetic expression of `n` `NewVar`s. Only the debug
 /// cross-check of [`mork_expr::pattern_cycles_and_intros`] applies it now; the live path needs no
@@ -1152,7 +1166,7 @@ impl Space {
             ResourceRequest::ACT(name) => {
                 let act = mmaps.as_mut().unwrap().entry(OwnedSourceItem::from(name)).or_insert_with(|| {
                     trace!(target: "query_multi_i", "open new ACT {}", name);
-                    ArenaCompactTree::open_mmap(format!("{ACT_PATH}{name}.act")).unwrap()
+                    ArenaCompactTree::open_mmap(act_path(name)).unwrap()
                 });
                 trace!(target: "query_multi_i", "taking RZ of {}", name);
                 Resource::ACT(act.read_zipper())

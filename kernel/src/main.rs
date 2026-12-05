@@ -1,7 +1,7 @@
 #![feature(string_from_utf8_lossy_owned, coroutine_trait)]
 
 use mork::{expr, prefix, sexpr, space};
-use mork::space::{transitions, unifications, writes, Space, ACT_PATH};
+use mork::space::{act_path, transitions, unifications, writes, Space};
 use mork_frontend::bytestring_parser::Parser;
 use mork_expr::{item_byte, serialize, SourceItem, Tag};
 use pathmap::PathMap;
@@ -2009,7 +2009,7 @@ fn source_act_two_bipolar_equal_crossed() {
     "#;
 
         act_s.add_all_sexpr(SPACE_EXPRS.as_bytes()).unwrap();
-        act_s.backup_tree(format!("{ACT_PATH}two_bipolar_equal_crossed.act")).unwrap();
+        act_s.backup_tree(act_path("two_bipolar_equal_crossed")).unwrap();
     };
 
     let mut s = Space::new();
@@ -2041,7 +2041,7 @@ fn source_space_act_two_bipolar_equal_crossed() {
     "#;
 
         act_s.add_all_sexpr(SPACE_EXPRS.as_bytes()).unwrap();
-        act_s.backup_tree(format!("{ACT_PATH}space_two_bipolar_equal_crossed.act")).unwrap();
+        act_s.backup_tree(act_path("space_two_bipolar_equal_crossed")).unwrap();
     };
 
     let mut s = Space::new();
@@ -3034,7 +3034,7 @@ fn sink_act_readback() {
 
     {
         let mut s = Space::new();
-        s.restore_tree(format!("{}sink_act_readback.act", ACT_PATH));
+        s.restore_tree(act_path("sink_act_readback")).unwrap();
         let mut v = vec![];
         s.dump_all_sexpr(&mut v).unwrap();
         let res = String::from_utf8_lossy_owned(v);
@@ -3062,7 +3062,7 @@ fn sink_act_mixed_readback() {
 
     {
         let mut s = Space::new();
-        s.restore_tree(format!("{}sink_act_mixed_readback.act", ACT_PATH));
+        s.restore_tree(act_path("sink_act_mixed_readback")).unwrap();
         let mut v = vec![];
         s.dump_all_sexpr(&mut v).unwrap();
         let res = String::from_utf8_lossy_owned(v);
@@ -3689,7 +3689,7 @@ fn bench_logic_query_act() {
 
     // let mut expr_buf = vec![];
     // std::fs::File::open(format!("{PROJECT_PATH}/resources/big.act")).unwrap().read_to_end(&mut expr_buf).unwrap();
-    std::fs::copy(format!("{PROJECT_PATH}/resources/big.act"), format!("{}big.act", ACT_PATH));
+    std::fs::copy(format!("{PROJECT_PATH}/resources/big.act"), act_path("big")).unwrap();
 
     let mut t0 = Instant::now();
     s.add_all_sexpr(b"(exec 0 (I (ACT big (axiom $x)) (ACT big (axiom $x))) (, (combined $x)))").unwrap();
@@ -6444,6 +6444,9 @@ fn main() {
             source_space_two_bipolar_equal_crossed();
             source_act_two_bipolar_equal_crossed();
             source_space_act_two_bipolar_equal_crossed();
+            sink_act_readback();
+            sink_act_mixed_readback();
+            source_sink_act_readback();
             source_cmp_eq();
             source_cmp_eq_var_constraint();
             source_cmp_ne();
@@ -6486,13 +6489,6 @@ fn main() {
 
             parse_csv();
             parse_json();
-
-            #[cfg(target_os = "linux")]
-            sink_act_readback();
-            #[cfg(target_os = "linux")]
-            sink_act_mixed_readback();
-            #[cfg(target_os = "linux")]
-            source_sink_act_readback();
 
             #[cfg(feature = "z3")]
             sink_z3_basic();

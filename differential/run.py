@@ -166,10 +166,11 @@ def check(prog, pz_bin, lf_bin, workdir, timeout, update):
     for tag, binary in (("pz", pz_bin), ("lf", lf_bin)):
         if binary is None:
             continue
-        code, steps, el = run_engine(binary, prog, slot + "." + tag + ".space",
+        out_path = slot + "." + tag + ".mm2"
+        code, steps, el = run_engine(binary, prog, out_path,
                                      slot + "." + tag + ".log", timeout)
         total += el
-        results[tag] = (code, steps, read_bytes(slot + "." + tag + ".space"))
+        results[tag] = (code, steps, read_bytes(out_path))
 
     for tag, (code, steps, space) in results.items():
         if code != 0:

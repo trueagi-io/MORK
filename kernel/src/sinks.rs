@@ -154,24 +154,32 @@ impl Sink for CompatSink {
     }
 }
 
-pub struct AddSink { e: Expr, changed: bool }
-impl Sink for AddSink {
-    fn new(e: Expr) -> Self { AddSink { e, changed: false } }
+// Subtree algebra operates below the focus. Leave the last byte of a ground
+// target below the writer root for buffered sinks and for pruning removals.
+fn trie_sink_request(e: Expr, header_len: usize, leave_last_byte: bool) -> WriteResourceRequest {
+    let prefix = unsafe {
+        e.prefix().unwrap_or_else(|_| {
+            let span = e.span();
+            slice_from_raw_parts(e.ptr, span.len() - usize::from(leave_last_byte))
+        }).as_ref().unwrap()
+    };
+    WriteResourceRequest::BTM(&prefix[header_len..])
+}
+
+pub struct InPlaceSink<const ADD: bool> { e: Expr, changed: bool }
+impl<const ADD: bool> Sink for InPlaceSink<ADD> {
+    fn new(e: Expr) -> Self { Self { e, changed: false } }
     fn request(&self) -> impl Iterator<Item=WriteResourceRequest> {
-        let p = &unsafe { self.e.prefix().unwrap_or_else(|x| self.e.span()).as_ref().unwrap() }[3..];
-        trace!(target: "sink", "+ requesting {}", serialize(p));
-        std::iter::once(WriteResourceRequest::BTM(p))
+        std::iter::once(trie_sink_request(self.e, 4, !ADD))
     }
     fn sink<'w, 'a, 'k, It : Iterator<Item=WriteResource<'w, 'a, 'k>>>(&mut self, mut it: It, path: &[u8]) where 'a : 'w, 'k : 'w {
         let WriteResource::BTM(wz) = it.next().unwrap() else { unreachable!() };
-        let mpath = &path[3+wz.root_prefix_path().len()..];
-        trace!(target: "sink", "+ at '{}' sinking raw '{}'", serialize(wz.root_prefix_path()), serialize(path));
-        trace!(target: "sink", "+ sinking '{}'", serialize(mpath));
+        let mpath = &path[4+wz.root_prefix_path().len()..];
+        trace!(target: "sink", "{}I sinking '{}'", if ADD { "+" } else { "-" }, serialize(mpath));
         wz.move_to_path(mpath);
-        self.changed |= wz.set_val(()).is_none();
+        self.changed |= if ADD { wz.set_val(()).is_none() } else { wz.remove_val(true).is_some() };
     }
-    fn finalize<'w, 'a, 'k, It : Iterator<Item=WriteResource<'w, 'a, 'k>>>(&mut self, it: It) -> bool where 'a : 'w, 'k : 'w {
-        trace!(target: "sink", "+ finalizing");
+    fn finalize<'w, 'a, 'k, It : Iterator<Item=WriteResource<'w, 'a, 'k>>>(&mut self, _it: It) -> bool where 'a : 'w, 'k : 'w {
         self.changed
     }
 }
@@ -335,39 +343,27 @@ impl Sink for ACTSink {
     }
 }
 
-pub struct RemoveSink { e: Expr, remove: PathMap<()> }
-// perhaps more performant to graft, remove*, and graft back?
-impl Sink for RemoveSink {
-    fn new(e: Expr) -> Self { RemoveSink { e, remove: PathMap::new() } }
-    fn request(&self) ->  impl Iterator<Item=WriteResourceRequest> {
-        // !! we're never grabbing the full expression path, because then we don't have the ability to remove the root value
-        let p = &unsafe { self.e.prefix().unwrap_or_else(|x| { let s = self.e.span(); slice_from_raw_parts(self.e.ptr, s.len() - 1) }).as_ref().unwrap() }[3..];
-        trace!(target: "sink", "- requesting {}", serialize(p));
-        std::iter::once(WriteResourceRequest::BTM(p))
+pub struct BufferedSink<const ADD: bool> { e: Expr, pending: PathMap<()> }
+impl<const ADD: bool> Sink for BufferedSink<ADD> {
+    fn new(e: Expr) -> Self { Self { e, pending: PathMap::new() } }
+    fn request(&self) -> impl Iterator<Item=WriteResourceRequest> {
+        std::iter::once(trie_sink_request(self.e, 3, true))
     }
     fn sink<'w, 'a, 'k, It : Iterator<Item=WriteResource<'w, 'a, 'k>>>(&mut self, mut it: It, path: &[u8]) where 'a : 'w, 'k : 'w {
         let WriteResource::BTM(wz) = it.next().unwrap() else { unreachable!() };
         let mpath = &path[3+wz.root_prefix_path().len()..];
-        trace!(target: "sink", "- at '{}' sinking raw '{}'", serialize(wz.root_prefix_path()), serialize(path));
-        trace!(target: "sink", "- sinking '{}'", serialize(mpath));
-        self.remove.insert(mpath, ());
+        trace!(target: "sink", "{} sinking '{}'", if ADD { "+" } else { "-" }, serialize(mpath));
+        self.pending.insert(mpath, ());
     }
     fn finalize<'w, 'a, 'k, It : Iterator<Item=WriteResource<'w, 'a, 'k>>>(&mut self, mut it: It) -> bool where 'a : 'w, 'k : 'w {
+        if self.pending.is_empty() { return false }
         let WriteResource::BTM(wz) = it.next().unwrap() else { unreachable!() };
         wz.reset();
-        trace!(target: "sink", "- finalizing by subtracting {} at '{}'", self.remove.val_count(), serialize(wz.origin_path()));
-        // match self.remove.remove(&[]) {
-        //     None => {}
-        //     Some(s) => {
-        //         println!("has root");
-        //         wz.remove_val(true);
-        //         println!("val not removed");
-        //     }
-        // }
-        match wz.subtract_into(&self.remove.read_zipper(), true) {
-            AlgebraicStatus::Element => { true }
-            AlgebraicStatus::Identity => { false }
-            AlgebraicStatus::None => { true } // GOAT maybe not?
+        if ADD {
+            wz.join_into(&self.pending.read_zipper()) == AlgebraicStatus::Element
+        } else {
+            // None also means the destination was already empty.
+            wz.child_count() != 0 && wz.subtract_into(&self.pending.read_zipper(), true) != AlgebraicStatus::Identity
         }
     }
 }
@@ -1244,7 +1240,8 @@ impl Sink for Z3Sink {
 }
 
 
-pub enum ASink { AddSink(AddSink), RemoveSink(RemoveSink), HeadSink(HeadTailSink<true>), TailSink(HeadTailSink<false>), CountSink(CountSink), HashSink(HashSink), SumSink(SumSink), AndSink(AndSink), ACTSink(ACTSink),
+pub enum ASink { AddSink(BufferedSink<true>), RemoveSink(BufferedSink<false>),
+    AddInPlace(InPlaceSink<true>), RemoveInPlace(InPlaceSink<false>), HeadSink(HeadTailSink<true>), TailSink(HeadTailSink<false>), CountSink(CountSink), HashSink(HashSink), SumSink(SumSink), AndSink(AndSink), ACTSink(ACTSink),
     #[cfg(feature = "wasm")]
     WASMSink(WASMSink),
     #[cfg(feature = "grounding")]
@@ -1269,9 +1266,13 @@ impl ASink {
 impl Sink for ASink {
     fn new(e: Expr) -> Self {
         if unsafe { *e.ptr == item_byte(Tag::Arity(2)) && *e.ptr.offset(1) == item_byte(Tag::SymbolSize(1)) && *e.ptr.offset(2) == b'-' } {
-            ASink::RemoveSink(RemoveSink::new(e))
+            ASink::RemoveSink(BufferedSink::new(e))
         } else if unsafe { *e.ptr == item_byte(Tag::Arity(2)) && *e.ptr.offset(1) == item_byte(Tag::SymbolSize(1)) && *e.ptr.offset(2) == b'+' } {
-            ASink::AddSink(AddSink::new(e))
+            ASink::AddSink(BufferedSink::new(e))
+        } else if unsafe { *e.ptr == item_byte(Tag::Arity(2)) && *e.ptr.offset(1) == item_byte(Tag::SymbolSize(2)) && *e.ptr.offset(2) == b'+' && *e.ptr.offset(3) == b'I' } {
+            ASink::AddInPlace(InPlaceSink::new(e))
+        } else if unsafe { *e.ptr == item_byte(Tag::Arity(2)) && *e.ptr.offset(1) == item_byte(Tag::SymbolSize(2)) && *e.ptr.offset(2) == b'-' && *e.ptr.offset(3) == b'I' } {
+            ASink::RemoveInPlace(InPlaceSink::new(e))
         } else if unsafe { *e.ptr == item_byte(Tag::Arity(2)) && *e.ptr.offset(1) == item_byte(Tag::SymbolSize(1)) && *e.ptr.offset(2) == b'U' } {
             ASink::USink(USink::new(e))
         } else if unsafe { *e.ptr == item_byte(Tag::Arity(2)) && *e.ptr.offset(1) == item_byte(Tag::SymbolSize(2)) && *e.ptr.offset(2) == b'A' && *e.ptr.offset(3) == b'U' } {
@@ -1336,6 +1337,8 @@ impl Sink for ASink {
         gen move {
             match self {
                 ASink::AddSink(s) => { for i in s.request().into_iter() { yield i } }
+                ASink::AddInPlace(s) => { for i in s.request().into_iter() { yield i } }
+                ASink::RemoveInPlace(s) => { for i in s.request().into_iter() { yield i } }
                 ASink::USink(s) => { for i in s.request().into_iter() { yield i } }
                 ASink::AUSink(s) => { for i in s.request().into_iter() { yield i } }
                 ASink::RemoveSink(s) => { for i in s.request().into_iter() { yield i } }
@@ -1363,6 +1366,8 @@ impl Sink for ASink {
     fn sink<'w, 'a, 'k, It : Iterator<Item=WriteResource<'w, 'a, 'k>>>(&mut self, it: It, path: &[u8]) where 'a : 'w, 'k : 'w {
         match self {
             ASink::AddSink(s) => { s.sink(it, path) }
+            ASink::AddInPlace(s) => { s.sink(it, path) }
+            ASink::RemoveInPlace(s) => { s.sink(it, path) }
             ASink::USink(s) => { s.sink(it, path) }
             ASink::AUSink(s) => { s.sink(it, path) }
             ASink::RemoveSink(s) => { s.sink(it, path) }
@@ -1390,6 +1395,8 @@ impl Sink for ASink {
     fn finalize<'w, 'a, 'k, It : Iterator<Item=WriteResource<'w, 'a, 'k>>>(&mut self, it: It) -> bool where 'a : 'w, 'k : 'w {
         match self {
             ASink::AddSink(s) => { s.finalize(it) }
+            ASink::AddInPlace(s) => { s.finalize(it) }
+            ASink::RemoveInPlace(s) => { s.finalize(it) }
             ASink::USink(s) => { s.finalize(it) }
             ASink::AUSink(s) => { s.finalize(it) }
             ASink::RemoveSink(s) => { s.finalize(it) }

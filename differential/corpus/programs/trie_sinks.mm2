@@ -1,0 +1,17 @@
+;; @desc Buffered sinks finalize in template order after all in-place writes.
+;; @expect
+;; @expect-steps 2
+
+(in a)
+(in b)
+(dead a)
+(dead b)
+(exec 0 (, (in $x))
+    (O (- (first $x)) (+ (first $x))
+       (+ (last $x)) (- (last $x))
+       (+ (keep $x)) (-I (keep $x))
+       (- (drop $x)) (+I (drop $x))
+       (+I (gone $x)) (-I (gone $x))
+       (-I (live $x)) (+I (live $x))
+       (+ ground) (-I (dead $x))))
+(exec 1 (I (BTM (in $x))) (O (-I (in $x)) (+I copied)))

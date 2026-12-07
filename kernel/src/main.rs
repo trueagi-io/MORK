@@ -2516,6 +2516,43 @@ fn sink_add_remove_var() {
     assert!(res.contains("(bar a)\n"));
 }
 
+fn sink_in_place_move() {
+    let mut s = Space::new();
+    s.add_all_sexpr(br#"
+        (src a one) (src a two) (src b three) (dst b) keep
+        (exec 0 (I (BTM (src $key $value)))
+                (O (-I (src $key $value)) (+I (dst $key)) (-I missing)))
+    "#).unwrap();
+    assert_eq!(s.metta_calculus(1), 1);
+
+    let mut output = Vec::new();
+    s.dump_all_sexpr(&mut output).unwrap();
+    assert_eq!(
+        set_from_newlines(std::str::from_utf8(&output).unwrap()),
+        set_from_newlines("(dst a)\n(dst b)\nkeep"),
+    );
+}
+
+fn sink_in_place_order() {
+    let mut s = Space::new();
+    s.add_all_sexpr(br#"
+        start
+        (exec 0 (, start)
+                (O (+ keep) (-I keep)
+                   (- drop) (+I drop)
+                   (-I on) (+I on)
+                   (+I off) (-I off)))
+    "#).unwrap();
+    assert_eq!(s.metta_calculus(1), 1);
+
+    let mut output = Vec::new();
+    s.dump_all_sexpr(&mut output).unwrap();
+    assert_eq!(
+        set_from_newlines(std::str::from_utf8(&output).unwrap()),
+        set_from_newlines("start\nkeep\non"),
+    );
+}
+
 fn sink_odd_even_sort() {
     let mut s = Space::new();
     const SPACE_EXPRS: &str = r#"
@@ -3504,6 +3541,39 @@ fn sink_wasm_add() {
 
     // println!("result: {res}");
     // assert_eq!(res, "(1 x P)\n(2 x P)\n(3 x P)\n(1 y P)\n(2 y P)\n(3 y P)\n(1 x Q)\n")
+}
+
+fn bench_trie_move() {
+    use std::fmt::Write as _;
+
+    let mut input = String::new();
+    let mut expected = String::new();
+    for group in 0..1024 {
+        for key in 0..256 {
+            writeln!(input, "(src {group:03x} {key:02x})").unwrap();
+            writeln!(expected, "(dst {group:03x} {key:02x})").unwrap();
+            if key % 2 == 0 {
+                writeln!(input, "(dst {group:03x} {key:02x})").unwrap();
+            }
+        }
+    }
+    let expected = set_from_newlines(&expected);
+
+    for (remove, add) in [("-", "+"), ("-", "+I"), ("-I", "+"), ("-I", "+I")] {
+        let mut s = Space::new();
+        s.add_all_sexpr(input.as_bytes()).unwrap();
+        let rule = format!("(exec 0 (, (src $g $k)) (O ({remove} (src $g $k)) ({add} (dst $g $k))))");
+        s.add_all_sexpr(rule.as_bytes()).unwrap();
+
+        let start = Instant::now();
+        let steps = s.metta_calculus(1);
+        let elapsed = start.elapsed();
+        assert_eq!(steps, 1);
+        let mut output = Vec::new();
+        s.dump_all_sexpr(&mut output).unwrap();
+        assert!(set_from_newlines(std::str::from_utf8(&output).unwrap()) == expected, "wrong space for {remove} {add}");
+        println!("move {remove} {add} in {} µs", elapsed.as_micros());
+    }
 }
 
 fn bench_sink_odd_even_sort(elements: usize) {
@@ -6380,8 +6450,8 @@ fn main() {
             println!("WARNING running in debug, if unintentional, build with --release");
             let mut selected: BTreeSet<&str> = only.split(",").collect();
             if selected.remove("default") { selected.extend(&["taxi_lts", "counter_machine", "transitive", "clique", "finite_domain", "process_calculus", "tile_puzzle_states", "bfc"]) }
-            if selected.remove("all") { selected.extend(&["taxi_lts", "counter_machine", "transitive", "clique", "finite_domain", "process_calculus", "exponential", "exponential_fringe", "odd_even_sort", "logic_query", "tile_puzzle_states", "bfc"]) }
-            if selected.remove("sinks") { selected.extend(&["taxi_lts", "odd_even_sort"]) }
+            if selected.remove("all") { selected.extend(&["taxi_lts", "counter_machine", "transitive", "clique", "finite_domain", "process_calculus", "exponential", "exponential_fringe", "odd_even_sort", "trie_move", "logic_query", "tile_puzzle_states", "bfc"]) }
+            if selected.remove("sinks") { selected.extend(&["taxi_lts", "odd_even_sort", "trie_move"]) }
 
             for b in selected {
                 println!("=== benchmarking {} ===", b);
@@ -6394,6 +6464,7 @@ fn main() {
                     "exponential" => { exponential(32); }
                     "exponential_fringe" => { exponential_fringe(15); }
                     "odd_even_sort" => { bench_sink_odd_even_sort(2000); }
+                    "trie_move" => { bench_trie_move(); }
                     "logic_query" => { bench_logic_query() }
                     "logic_query_act" => { bench_logic_query_act() }
                     "flybase" => { bench_flybase() }
@@ -6456,6 +6527,8 @@ fn main() {
             sink_odd_even_sort();
             sink_add_remove();
             sink_add_remove_var();
+            sink_in_place_move();
+            sink_in_place_order();
             sink_unify();
             sink_anti_unify();
             sink_head();

@@ -662,19 +662,22 @@ impl Sink for HashSink {
                 loop {
                     let clen = prz.origin_path().len();
 
-                    let hash = prz.fork_read_zipper().hash();
+                    // Skip candidate if focus path does not exist (fork_read_zipper returns None).
+                    if let Some(rz) = prz.fork_read_zipper() {
+                        let hash = rz.hash();
 
-                    let cnt_str = hash.to_be_bytes();
-                    trace!(target: "sink", "'{}' and under {}", serialize(prz.origin_path()), hash);
-                    assert_eq!(prz.origin_path().len(), clen);
+                        let cnt_str = hash.to_be_bytes();
+                        trace!(target: "sink", "'{}' and under {}", serialize(prz.origin_path()), hash);
+                        assert_eq!(prz.origin_path().len(), clen);
 
-                    let fixed_number = &prz.origin_path()[prz.origin_path().len()-(size as usize)..];
-                    if fixed_number == &cnt_str[..] {
-                        let fixed = &prz.origin_path()[..prz.origin_path().len()-(1+size as usize)];
-                        trace!(target: "sink", "fixed payload {}", serialize(fixed));
-                        wz.move_to_path(fixed);
-                        wz.set_val(());
-                        changed |= true;
+                        let fixed_number = &prz.origin_path()[prz.origin_path().len()-(size as usize)..];
+                        if fixed_number == &cnt_str[..] {
+                            let fixed = &prz.origin_path()[..prz.origin_path().len()-(1+size as usize)];
+                            trace!(target: "sink", "fixed payload {}", serialize(fixed));
+                            wz.move_to_path(fixed);
+                            wz.set_val(());
+                            changed |= true;
+                        }
                     }
 
                     if !prz.to_next_k_path(size as _) { break }
@@ -692,21 +695,24 @@ impl Sink for HashSink {
             }
             if let Some(first_byte) = prz.descend_first_byte() {
                 if let Tag::VarRef(k) = byte_item(first_byte) {
-                    let hash = prz.fork_read_zipper().hash();
-                    let cnt_str = hash.to_be_bytes();
+                    // Skip candidate if focus path does not exist (fork_read_zipper returns None).
+                    if let Some(rz) = prz.fork_read_zipper() {
+                        let hash = rz.hash();
+                        let cnt_str = hash.to_be_bytes();
 
-                    let mut cntv = vec![item_byte(Tag::SymbolSize(cnt_str.len() as _))];
-                    cntv.extend_from_slice(&cnt_str[..]);
-                    let varref = &prz.path()[..prz.path().len()-1];
-                    let ie = Expr { ptr: (&varref[0] as *const u8).cast_mut() };
-                    let mut oz = ExprZipper::new(Expr{ ptr: buffer.as_mut_ptr() });
-                    trace!(target: "sink", "hash ref guard '{}' var {:?} with '{}'", serialize(varref), k, serialize(&cntv[..]));
-                    let os = ie.substitute_one_de_bruijn(k, Expr{ ptr: cntv.as_mut_ptr() }, &mut oz);
-                    unsafe { buffer.set_len(oz.loc) }
-                    trace!(target: "sink", "hash ref guard subs '{:?}'", serialize(&buffer[..oz.loc]));
-                    wz.move_to_path(&buffer[wz.root_prefix_path().len()..oz.loc]);
-                    wz.set_val(());
-                    changed |= true
+                        let mut cntv = vec![item_byte(Tag::SymbolSize(cnt_str.len() as _))];
+                        cntv.extend_from_slice(&cnt_str[..]);
+                        let varref = &prz.path()[..prz.path().len()-1];
+                        let ie = Expr { ptr: (&varref[0] as *const u8).cast_mut() };
+                        let mut oz = ExprZipper::new(Expr{ ptr: buffer.as_mut_ptr() });
+                        trace!(target: "sink", "hash ref guard '{}' var {:?} with '{}'", serialize(varref), k, serialize(&cntv[..]));
+                        let os = ie.substitute_one_de_bruijn(k, Expr{ ptr: cntv.as_mut_ptr() }, &mut oz);
+                        unsafe { buffer.set_len(oz.loc) }
+                        trace!(target: "sink", "hash ref guard subs '{:?}'", serialize(&buffer[..oz.loc]));
+                        wz.move_to_path(&buffer[wz.root_prefix_path().len()..oz.loc]);
+                        wz.set_val(());
+                        changed |= true
+                    }
                 }
                 prz.ascend_byte();
             }
@@ -761,23 +767,25 @@ impl Sink for AndSink {
                     let mut total = !0u8;
                     let clen = prz.origin_path().len();
 
-                    let mut rz = prz.fork_read_zipper();
-                    while rz.to_next_val() {
-                        let p = rz.origin_path();
-                        trace!(target: "sink", "path number {:?}", serialize(&p[clen..]));
-                        total &= p[clen+1];
-                    }
-                    let cnt_str = [total];
-                    trace!(target: "sink", "'{}' and under {}", serialize(prz.origin_path()), total);
-                    assert_eq!(prz.origin_path().len(), clen);
+                    // Skip candidate if focus path does not exist (fork_read_zipper returns None).
+                    if let Some(mut rz) = prz.fork_read_zipper() {
+                        while rz.to_next_val() {
+                            let p = rz.origin_path();
+                            trace!(target: "sink", "path number {:?}", serialize(&p[clen..]));
+                            total &= p[clen+1];
+                        }
+                        let cnt_str = [total];
+                        trace!(target: "sink", "'{}' and under {}", serialize(prz.origin_path()), total);
+                        assert_eq!(prz.origin_path().len(), clen);
 
-                    let fixed_number = &prz.origin_path()[prz.origin_path().len()-(size as usize)..];
-                    if fixed_number == &cnt_str[..] {
-                        let fixed = &prz.origin_path()[..prz.origin_path().len()-(1+size as usize)];
-                        trace!(target: "sink", "fixed payload {}", serialize(fixed));
-                        wz.move_to_path(fixed);
-                        wz.set_val(());
-                        changed |= true;
+                        let fixed_number = &prz.origin_path()[prz.origin_path().len()-(size as usize)..];
+                        if fixed_number == &cnt_str[..] {
+                            let fixed = &prz.origin_path()[..prz.origin_path().len()-(1+size as usize)];
+                            trace!(target: "sink", "fixed payload {}", serialize(fixed));
+                            wz.move_to_path(fixed);
+                            wz.set_val(());
+                            changed |= true;
+                        }
                     }
 
                     if !prz.to_next_k_path(size as _) { break }
@@ -797,27 +805,29 @@ impl Sink for AndSink {
                 if let Tag::VarRef(k) = byte_item(first_byte) {
                     let mut total = !0u8;
                     let clen = prz.path().len();
-                    let mut rz = prz.fork_read_zipper();
-                    while rz.to_next_val() {
-                        let p = rz.origin_path();
-                        trace!(target: "sink", "and path {:?}", serialize(p));
-                        trace!(target: "sink", "and path {:?}", serialize(&p[clen+1..]));
-                        total &= p[clen+1];
-                    }
-                    let cnt_str = [total];
+                    // Skip candidate if focus path does not exist (fork_read_zipper returns None).
+                    if let Some(mut rz) = prz.fork_read_zipper() {
+                        while rz.to_next_val() {
+                            let p = rz.origin_path();
+                            trace!(target: "sink", "and path {:?}", serialize(p));
+                            trace!(target: "sink", "and path {:?}", serialize(&p[clen+1..]));
+                            total &= p[clen+1];
+                        }
+                        let cnt_str = [total];
 
-                    let mut cntv = vec![item_byte(Tag::SymbolSize(cnt_str.len() as _))];
-                    cntv.extend_from_slice(&cnt_str[..]);
-                    let varref = &prz.path()[..prz.path().len()-1];
-                    let ie = Expr { ptr: (&varref[0] as *const u8).cast_mut() };
-                    let mut oz = ExprZipper::new(Expr{ ptr: buffer.as_mut_ptr() });
-                    trace!(target: "sink", "and ref guard '{}' var {:?} with '{}'", serialize(varref), k, serialize(&cntv[..]));
-                    let os = ie.substitute_one_de_bruijn(k, Expr{ ptr: cntv.as_mut_ptr() }, &mut oz);
-                    unsafe { buffer.set_len(oz.loc) }
-                    trace!(target: "sink", "and ref guard subs '{:?}'", serialize(&buffer[..oz.loc]));
-                    wz.move_to_path(&buffer[wz.root_prefix_path().len()..oz.loc]);
-                    wz.set_val(());
-                    changed |= true
+                        let mut cntv = vec![item_byte(Tag::SymbolSize(cnt_str.len() as _))];
+                        cntv.extend_from_slice(&cnt_str[..]);
+                        let varref = &prz.path()[..prz.path().len()-1];
+                        let ie = Expr { ptr: (&varref[0] as *const u8).cast_mut() };
+                        let mut oz = ExprZipper::new(Expr{ ptr: buffer.as_mut_ptr() });
+                        trace!(target: "sink", "and ref guard '{}' var {:?} with '{}'", serialize(varref), k, serialize(&cntv[..]));
+                        let os = ie.substitute_one_de_bruijn(k, Expr{ ptr: cntv.as_mut_ptr() }, &mut oz);
+                        unsafe { buffer.set_len(oz.loc) }
+                        trace!(target: "sink", "and ref guard subs '{:?}'", serialize(&buffer[..oz.loc]));
+                        wz.move_to_path(&buffer[wz.root_prefix_path().len()..oz.loc]);
+                        wz.set_val(());
+                        changed |= true
+                    }
                 }
                 prz.ascend_byte();
             }
@@ -870,23 +880,25 @@ impl Sink for SumSink {
                     let mut total = 0u32;
                     let clen = prz.origin_path().len();
 
-                    let mut rz = prz.fork_read_zipper();
-                    while rz.to_next_val() {
-                        let p = rz.origin_path();
-                        trace!(target: "sink", "path number {:?}", serialize(&p[clen..]));
-                        total += u32::from_str_radix(str::from_utf8(&p[clen+1..]).unwrap(), 10).unwrap();
-                    }
-                    let cnt_str = total.to_string();
-                    trace!(target: "sink", "'{}' and under {}", serialize(prz.origin_path()), total);
-                    assert_eq!(prz.origin_path().len(), clen);
+                    // Skip candidate if focus path does not exist (fork_read_zipper returns None).
+                    if let Some(mut rz) = prz.fork_read_zipper() {
+                        while rz.to_next_val() {
+                            let p = rz.origin_path();
+                            trace!(target: "sink", "path number {:?}", serialize(&p[clen..]));
+                            total += u32::from_str_radix(str::from_utf8(&p[clen+1..]).unwrap(), 10).unwrap();
+                        }
+                        let cnt_str = total.to_string();
+                        trace!(target: "sink", "'{}' and under {}", serialize(prz.origin_path()), total);
+                        assert_eq!(prz.origin_path().len(), clen);
 
-                    let fixed_number = &prz.origin_path()[prz.origin_path().len()-(size as usize)..];
-                    if fixed_number == cnt_str.as_bytes() {
-                        let fixed = &prz.origin_path()[..prz.origin_path().len()-(1+size as usize)];
-                        trace!(target: "sink", "fixed payload {}", serialize(fixed));
-                        wz.move_to_path(fixed);
-                        wz.set_val(());
-                        changed |= true;
+                        let fixed_number = &prz.origin_path()[prz.origin_path().len()-(size as usize)..];
+                        if fixed_number == cnt_str.as_bytes() {
+                            let fixed = &prz.origin_path()[..prz.origin_path().len()-(1+size as usize)];
+                            trace!(target: "sink", "fixed payload {}", serialize(fixed));
+                            wz.move_to_path(fixed);
+                            wz.set_val(());
+                            changed |= true;
+                        }
                     }
 
                     if !prz.to_next_k_path(size as _) { break }
@@ -906,27 +918,29 @@ impl Sink for SumSink {
                 if let Tag::VarRef(k) = byte_item(first_byte) {
                     let mut total = 0u32;
                     let clen = prz.path().len();
-                    let mut rz = prz.fork_read_zipper();
-                    while rz.to_next_val() {
-                        let p = rz.origin_path();
-                        trace!(target: "sink", "path {:?}", serialize(p));
-                        trace!(target: "sink", "path {:?}", serialize(&p[clen+1..]));
-                        total += u32::from_str_radix(str::from_utf8(&p[clen+1..]).unwrap(), 10).unwrap();
-                    }
-                    let cnt_str = total.to_string();
+                    // Skip candidate if focus path does not exist (fork_read_zipper returns None).
+                    if let Some(mut rz) = prz.fork_read_zipper() {
+                        while rz.to_next_val() {
+                            let p = rz.origin_path();
+                            trace!(target: "sink", "path {:?}", serialize(p));
+                            trace!(target: "sink", "path {:?}", serialize(&p[clen+1..]));
+                            total += u32::from_str_radix(str::from_utf8(&p[clen+1..]).unwrap(), 10).unwrap();
+                        }
+                        let cnt_str = total.to_string();
 
-                    let mut cntv = vec![item_byte(Tag::SymbolSize(cnt_str.len() as _))];
-                    cntv.extend_from_slice(cnt_str.as_bytes());
-                    let varref = &prz.path()[..prz.path().len()-1];
-                    let ie = Expr { ptr: (&varref[0] as *const u8).cast_mut() };
-                    let mut oz = ExprZipper::new(Expr{ ptr: buffer.as_mut_ptr() });
-                    trace!(target: "sink", "ref guard '{}' var {:?} with '{}'", serialize(varref), k, serialize(&cntv[..]));
-                    let os = ie.substitute_one_de_bruijn(k, Expr{ ptr: cntv.as_mut_ptr() }, &mut oz);
-                    unsafe { buffer.set_len(oz.loc) }
-                    trace!(target: "sink", "ref guard subs '{:?}'", serialize(&buffer[..oz.loc]));
-                    wz.move_to_path(&buffer[wz.root_prefix_path().len()..oz.loc]);
-                    wz.set_val(());
-                    changed |= true
+                        let mut cntv = vec![item_byte(Tag::SymbolSize(cnt_str.len() as _))];
+                        cntv.extend_from_slice(cnt_str.as_bytes());
+                        let varref = &prz.path()[..prz.path().len()-1];
+                        let ie = Expr { ptr: (&varref[0] as *const u8).cast_mut() };
+                        let mut oz = ExprZipper::new(Expr{ ptr: buffer.as_mut_ptr() });
+                        trace!(target: "sink", "ref guard '{}' var {:?} with '{}'", serialize(varref), k, serialize(&cntv[..]));
+                        let os = ie.substitute_one_de_bruijn(k, Expr{ ptr: cntv.as_mut_ptr() }, &mut oz);
+                        unsafe { buffer.set_len(oz.loc) }
+                        trace!(target: "sink", "ref guard subs '{:?}'", serialize(&buffer[..oz.loc]));
+                        wz.move_to_path(&buffer[wz.root_prefix_path().len()..oz.loc]);
+                        wz.set_val(());
+                        changed |= true
+                    }
                 }
                 prz.ascend_byte();
             }
@@ -1012,23 +1026,25 @@ impl<Reduction : FloatReduction> Sink for FloatReductionSink<Reduction> {
                     let mut total = Reduction::ACC;
                     let clen = prz.origin_path().len();
 
-                    let mut rz = prz.fork_read_zipper();
-                    while rz.to_next_val() {
-                        let p = rz.origin_path();
-                        trace!(target: "sink", "path number {:?}", serialize(&p[clen..]));
-                        Reduction::op(&mut total, str::parse::<f64>(str::from_utf8(&p[clen+1..]).unwrap()).unwrap());
-                    }
-                    let min_str = total.to_string();
-                    trace!(target: "sink", "'{}' and under {}", serialize(prz.origin_path()), total);
-                    assert_eq!(prz.origin_path().len(), clen);
+                    // Skip candidate if focus path does not exist (fork_read_zipper returns None).
+                    if let Some(mut rz) = prz.fork_read_zipper() {
+                        while rz.to_next_val() {
+                            let p = rz.origin_path();
+                            trace!(target: "sink", "path number {:?}", serialize(&p[clen..]));
+                            Reduction::op(&mut total, str::parse::<f64>(str::from_utf8(&p[clen+1..]).unwrap()).unwrap());
+                        }
+                        let min_str = total.to_string();
+                        trace!(target: "sink", "'{}' and under {}", serialize(prz.origin_path()), total);
+                        assert_eq!(prz.origin_path().len(), clen);
 
-                    let fixed_number = &prz.origin_path()[prz.origin_path().len()-(size as usize)..];
-                    if fixed_number == min_str.as_bytes() {
-                        let fixed = &prz.origin_path()[..prz.origin_path().len()-(1+size as usize)];
-                        trace!(target: "sink", "fixed payload {}", serialize(fixed));
-                        wz.move_to_path(fixed);
-                        wz.set_val(());
-                        changed |= true;
+                        let fixed_number = &prz.origin_path()[prz.origin_path().len()-(size as usize)..];
+                        if fixed_number == min_str.as_bytes() {
+                            let fixed = &prz.origin_path()[..prz.origin_path().len()-(1+size as usize)];
+                            trace!(target: "sink", "fixed payload {}", serialize(fixed));
+                            wz.move_to_path(fixed);
+                            wz.set_val(());
+                            changed |= true;
+                        }
                     }
 
                     if !prz.to_next_k_path(size as _) { break }
@@ -1048,27 +1064,29 @@ impl<Reduction : FloatReduction> Sink for FloatReductionSink<Reduction> {
                 if let Tag::VarRef(k) = byte_item(first_byte) {
                     let mut total = Reduction::ACC;
                     let clen = prz.path().len();
-                    let mut rz = prz.fork_read_zipper();
-                    while rz.to_next_val() {
-                        let p = rz.origin_path();
-                        trace!(target: "sink", "path {:?}", serialize(p));
-                        trace!(target: "sink", "path {:?}", serialize(&p[clen+1..]));
-                        Reduction::op(&mut total, str::parse::<f64>(str::from_utf8(&p[clen+1..]).unwrap()).unwrap());
-                    }
-                    let min_str = total.to_string();
+                    // Skip candidate if focus path does not exist (fork_read_zipper returns None).
+                    if let Some(mut rz) = prz.fork_read_zipper() {
+                        while rz.to_next_val() {
+                            let p = rz.origin_path();
+                            trace!(target: "sink", "path {:?}", serialize(p));
+                            trace!(target: "sink", "path {:?}", serialize(&p[clen+1..]));
+                            Reduction::op(&mut total, str::parse::<f64>(str::from_utf8(&p[clen+1..]).unwrap()).unwrap());
+                        }
+                        let min_str = total.to_string();
 
-                    let mut cntv = vec![item_byte(Tag::SymbolSize(min_str.len() as _))];
-                    cntv.extend_from_slice(min_str.as_bytes());
-                    let varref = &prz.path()[..prz.path().len()-1];
-                    let ie = Expr { ptr: (&varref[0] as *const u8).cast_mut() };
-                    let mut oz = ExprZipper::new(Expr{ ptr: buffer.as_mut_ptr() });
-                    trace!(target: "sink", "ref guard '{}' var {:?} with '{}'", serialize(varref), k, serialize(&cntv[..]));
-                    let os = ie.substitute_one_de_bruijn(k, Expr{ ptr: cntv.as_mut_ptr() }, &mut oz);
-                    unsafe { buffer.set_len(oz.loc) }
-                    trace!(target: "sink", "ref guard subs '{:?}'", serialize(&buffer[..oz.loc]));
-                    wz.move_to_path(&buffer[wz.root_prefix_path().len()..oz.loc]);
-                    wz.set_val(());
-                    changed |= true
+                        let mut cntv = vec![item_byte(Tag::SymbolSize(min_str.len() as _))];
+                        cntv.extend_from_slice(min_str.as_bytes());
+                        let varref = &prz.path()[..prz.path().len()-1];
+                        let ie = Expr { ptr: (&varref[0] as *const u8).cast_mut() };
+                        let mut oz = ExprZipper::new(Expr{ ptr: buffer.as_mut_ptr() });
+                        trace!(target: "sink", "ref guard '{}' var {:?} with '{}'", serialize(varref), k, serialize(&cntv[..]));
+                        let os = ie.substitute_one_de_bruijn(k, Expr{ ptr: cntv.as_mut_ptr() }, &mut oz);
+                        unsafe { buffer.set_len(oz.loc) }
+                        trace!(target: "sink", "ref guard subs '{:?}'", serialize(&buffer[..oz.loc]));
+                        wz.move_to_path(&buffer[wz.root_prefix_path().len()..oz.loc]);
+                        wz.set_val(());
+                        changed |= true
+                    }
                 }
                 prz.ascend_byte();
             }
@@ -1139,11 +1157,13 @@ impl Sink for PureSink {
                 loop {
                     let clen = prz.origin_path().len();
 
-                    let mut rz = prz.fork_read_zipper();
-                    'vals: while rz.to_next_val() {
-                        let p = rz.origin_path();
-                        trace!(target: "sink", "path number {:?}", serialize(&p[clen..]));
-                        todo!();
+                    // Skip candidate if focus path does not exist (fork_read_zipper returns None).
+                    if let Some(mut rz) = prz.fork_read_zipper() {
+                        'vals: while rz.to_next_val() {
+                            let p = rz.origin_path();
+                            trace!(target: "sink", "path number {:?}", serialize(&p[clen..]));
+                            todo!();
+                        }
                     }
 
                     if !prz.to_next_k_path(size as _) { break }
@@ -1170,34 +1190,36 @@ impl Sink for PureSink {
             if let Some(first_byte) = prz.descend_first_byte() {
                 if let Tag::VarRef(k) = byte_item(first_byte) {
                     let clen = prz.path().len();
-                    let mut rz = prz.fork_read_zipper();
-                    'vals: while rz.to_next_val() {
-                        let p = rz.origin_path();
-                        trace!(target: "sink", "path {:?}", serialize(p));
-                        trace!(target: "sink", "path {:?}", serialize(&p[clen..]));
+                    // Skip candidate if focus path does not exist (fork_read_zipper returns None).
+                    if let Some(mut rz) = prz.fork_read_zipper() {
+                        'vals: while rz.to_next_val() {
+                            let p = rz.origin_path();
+                            trace!(target: "sink", "path {:?}", serialize(p));
+                            trace!(target: "sink", "path {:?}", serialize(&p[clen..]));
 
-                        let mut res = match self.scope.eval(ExprSource::new(&p[clen])) {
-                            Ok(res) => { res }
-                            Err(er) => { trace!(target: "pure", "err {}", er); continue 'vals }
-                        };
+                            let mut res = match self.scope.eval(ExprSource::new(&p[clen])) {
+                                Ok(res) => { res }
+                                Err(er) => { trace!(target: "pure", "err {}", er); continue 'vals }
+                            };
 
-                        trace!(target: "sink", "result {:?}", serialize(&res[..]));
+                            trace!(target: "sink", "result {:?}", serialize(&res[..]));
 
-                        let varref = &prz.path()[..prz.path().len()-1];
-                        let ie = Expr { ptr: (&varref[0] as *const u8).cast_mut() };
-                        let mut oz = ExprZipper::new(Expr{ ptr: buffer.as_mut_ptr() });
-                        trace!(target: "sink", "ref guard '{}' var {:?} with '{}'", serialize(varref), k, serialize(&res[..]));
-                        // eval returns the result still numbered in the sink expression's
-                        // namespace, so it splices at that base (#135). The pattern is a bare
-                        // var-ref and introduces nothing, hence the template's own count.
-                        let base = ie.newvars() as u8;
-                        let os = ie.substitute_one_de_bruijn_at(k, base, Expr{ ptr: res.as_mut_ptr() }, &mut oz);
-                        unsafe { buffer.set_len(oz.loc) }
-                        trace!(target: "sink", "ref guard subs '{:?}'", serialize(&buffer[..oz.loc]));
-                        wz.move_to_path(&buffer[wz.root_prefix_path().len()..oz.loc]);
-                        wz.set_val(());
-                        changed |= true;
-                        self.scope.return_alloc(res);
+                            let varref = &prz.path()[..prz.path().len()-1];
+                            let ie = Expr { ptr: (&varref[0] as *const u8).cast_mut() };
+                            let mut oz = ExprZipper::new(Expr{ ptr: buffer.as_mut_ptr() });
+                            trace!(target: "sink", "ref guard '{}' var {:?} with '{}'", serialize(varref), k, serialize(&res[..]));
+                            // eval returns the result still numbered in the sink expression's
+                            // namespace, so it splices at that base (#135). The pattern is a bare
+                            // var-ref and introduces nothing, hence the template's own count.
+                            let base = ie.newvars() as u8;
+                            let os = ie.substitute_one_de_bruijn_at(k, base, Expr{ ptr: res.as_mut_ptr() }, &mut oz);
+                            unsafe { buffer.set_len(oz.loc) }
+                            trace!(target: "sink", "ref guard subs '{:?}'", serialize(&buffer[..oz.loc]));
+                            wz.move_to_path(&buffer[wz.root_prefix_path().len()..oz.loc]);
+                            wz.set_val(());
+                            changed |= true;
+                            self.scope.return_alloc(res);
+                        }
                     }
                 }
                 prz.ascend_byte();

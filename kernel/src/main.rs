@@ -1392,6 +1392,50 @@ fn sink_pure_compound_multiplicity() {
     assert_eq!(res, "(P 1 5)\n(P 2 5)\n(P 3 5)\n");
 }
 
+fn sink_pure_capture_keeps_variables() {
+    // A call result shares variables with the template and the pattern, exactly as when
+    // the result is stored first and matched by a second exec.
+    for (pure, expected) in [
+        ("(R $r) (R2 $r) (tuple R2 (' ($a $a)))", "(R ($a $a))\n"),
+        ("(R $z $x) (a $x) (' (a (f $z)))", "(R $a (f $a))\n"),
+        ("(R $z $x) (a $x) (' (a ($z $w $w)))", "(R $a ($a $b $b))\n"),
+        ("(R $z) (a $z) (' (a (g $z)))", ""),
+        // a bare capture of a variable the template only introduces later
+        ("(R $r $z) $r (' (f $z))", "(R (f $a) $a)\n"),
+    ] {
+        let mut s = Space::new();
+        s.add_all_sexpr(format!("(exec 0 (,) (O (pure {pure})))").as_bytes()).unwrap();
+        s.metta_calculus(1000000000000000);
+
+        let mut v = vec![];
+        s.dump_all_sexpr(&mut v).unwrap();
+        assert_eq!(String::from_utf8(v).unwrap(), expected, "(pure {pure})");
+    }
+}
+
+fn sink_pure_patterns_sharing_a_template() {
+    let mut s = Space::new();
+
+    // The body instantiates the pattern to `$a`, `$b` and `(1 $c)` under one template;
+    // every one of them has to emit.
+    const SPACE_EXPRS: &str = r#"
+(P $a $b $a)
+(P $a $b $b)
+(P $a $b (1 $c))
+(exec 0 (, (P $x $y $p)) (O (pure (ok $x $y) $p (tuple 1 2))))
+    "#;
+
+    s.add_all_sexpr(SPACE_EXPRS.as_bytes()).unwrap();
+    s.metta_calculus(1000000000000000);
+
+    let mut v = vec![];
+    s.dump_sexpr(expr!(s, "[3] ok $ $"), expr!(s, "[3] ok _1 _2"), &mut v);
+    let res = String::from_utf8(v).unwrap();
+    let mut lines: Vec<&str> = res.lines().collect();
+    lines.sort();
+    assert_eq!(lines, ["(ok $a $b)", "(ok $a (1 2))", "(ok (1 2) $a)"]);
+}
+
 fn sink_bass64url_ident() {
     let mut s = Space::new();
 
@@ -6666,6 +6710,8 @@ fn main() {
             sink_pure_pattern_rejection();
             sink_pure_symbol_guard();
             sink_pure_compound_multiplicity();
+            sink_pure_capture_keeps_variables();
+            sink_pure_patterns_sharing_a_template();
             sink_bass64url_ident();
             sink_hex_ident();
             sink_hash_expr();

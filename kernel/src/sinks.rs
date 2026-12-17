@@ -1103,149 +1103,51 @@ impl Sink for PureSink {
         trace!(target: "sink", "pure requesting {}", serialize(p));
         std::iter::once(WriteResourceRequest::BTM(p))
     }
-    fn sink<'w, 'a, 'k, It : Iterator<Item=WriteResource<'w, 'a, 'k>>>(&mut self, mut it: It, path: &[u8]) where 'a : 'w, 'k : 'w {
-        let WriteResource::BTM(wz) = it.next().unwrap() else { unreachable!() };
-        let mpath = &path[6+wz.root_prefix_path().len()..];
-        let ctx = unsafe { Expr { ptr: mpath.as_ptr().cast_mut() } };
-        trace!(target: "sink", "pure at '{}' sinking raw '{}'", serialize(wz.root_prefix_path()), serialize(path));
-        trace!(target: "sink", "pure registering in ctx {:?}", serialize(mpath));
-        self.unique.insert(mpath, ());
-
+    fn sink<'w, 'a, 'k, It : Iterator<Item=WriteResource<'w, 'a, 'k>>>(&mut self, _it: It, path: &[u8]) where 'a : 'w, 'k : 'w {
+        trace!(target: "sink", "pure registering '{}'", serialize(path));
+        self.unique.insert(path, ());
     }
     fn finalize<'w, 'a, 'k, It : Iterator<Item=WriteResource<'w, 'a, 'k>>>(&mut self, mut it: It) -> bool where 'a : 'w, 'k : 'w {
         let WriteResource::BTM(wz) = it.next().unwrap() else { unreachable!() };
         wz.reset();
+        let root = wz.root_prefix_path().len();
         trace!(target: "sink", "pure finalizing by reducing {} at '{}'", self.unique.val_count(), serialize(wz.origin_path()));
 
-        let mut _to_swap = PathMap::new(); std::mem::swap(&mut self.unique, &mut _to_swap);
-        let mut rooted_input = PathMap::new();
-        rooted_input.write_zipper_at_path(wz.root_prefix_path()).graft_map(_to_swap);
-
-        static v: &'static [u8] = &[item_byte(Tag::NewVar)];
-        let mut prz = OneFactor::new(rooted_input.into_read_zipper(&[]));
-        let prz_ptr = (&prz) as *const OneFactor<_>;
+        let unique = mem::take(&mut self.unique);
         let mut changed = false;
-        let mut buffer: Vec<u8> = Vec::with_capacity(1 << 32);
-        let mut wargs: Vec<ExprEnv> = Vec::new();
-        let mut pbuffer: Vec<u8> = Vec::new();
-        let mut pstack = Vec::new();
-        let mut passignments = Vec::new();
-        crate::space::Space::query_multi_raw(unsafe { prz_ptr.cast_mut().as_mut().unwrap() }, &[ExprEnv::new(0, Expr{ ptr: v.as_ptr().cast_mut() })], |refs_bindings, loc| {
+        let mut buffer: Vec<u8> = vec![];
+        let (mut args, mut stack, mut assignments) = (vec![], vec![], vec![]);
+        let mut rz = unique.read_zipper();
+        while rz.to_next_val() {
+            args.clear();
+            ExprEnv::new(0, Expr { ptr: rz.path().as_ptr().cast_mut() }).args(&mut args);
+            let [_pure, template, pattern, call] = args[..] else { unreachable!() };
 
-            // A pattern led by a symbol or a compound is a rejection pattern (#136): evaluate
-            // the call, unify the result against the pattern, and emit the template under the
-            // resulting bindings; a result that does not unify emits nothing. The engine's own
-            // unify/apply do the matching, so data-side variables and occurs rejection behave
-            // exactly as they do in a rewrite over `(mytag <pat>)`.
-            for class in [crate::space::SIZES, crate::space::ARITIES] {
-                for b in prz.child_mask().and(&ByteMask(class)).iter() {
-                    prz.descend_to_byte(b);
-                    debug_assert!(prz.path_exists());
-                    let mut rz = prz.fork_read_zipper().expect("focus path exists");
-                    'triples: while rz.to_next_val() {
-                        // The value path is the concatenated (template pattern call) triple, the
-                        // request having stripped `(pure`. `subterms` splits the run in place and
-                        // threads the de Bruijn base across the three, so they share one variable
-                        // namespace and the pattern's VarRefs resolve to the template's
-                        // introductions.
-                        let full = rz.origin_path();
-                        wargs.clear();
-                        ExprEnv::new(0, Expr { ptr: full.as_ptr().cast_mut() }).subterms(3, &mut wargs);
-                        let &[tpl_env, pat_env, call_env] = &wargs[..] else {
-                            trace!(target: "sink", "pure malformed triple {}", serialize(full));
-                            continue 'triples
-                        };
-
-                        let mut res = match self.scope.eval(ExprSource::new(call_env.subsexpr().ptr)) {
-                            Ok(res) => { res }
-                            Err(er) => { trace!(target: "pure", "err {}", er); continue 'triples }
-                        };
-                        trace!(target: "sink", "pattern guard result {:?}", serialize(&res[..]));
-
-                        let mut pairs = vec![(pat_env, ExprEnv::new(1, Expr { ptr: res.as_mut_ptr() }))];
-                        match unify(&mut pairs) {
-                            Ok(bindings) => {
-                                pbuffer.clear();
-                                // `expr-opt` moved the macro onto `ItemSink`; the buffer goes in
-                                // through `VecSink` the way `Space`'s emit paths do.
-                                let applied = {
-                                    let mut sink = mork_expr::VecSink(&mut pbuffer);
-                                    mork_expr::apply_e_clears_stacks_and_cycles_check!(0, 0, 0, tpl_env.subsexpr(), &bindings, sink, pstack, passignments)
-                                };
-                                if let (_, _, true) = applied {
-                                    let rooted = wz.root_prefix_path().len();
-                                    if pbuffer.len() > rooted {
-                                        trace!(target: "sink", "pattern guard emit '{}'", serialize(&pbuffer[..]));
-                                        wz.move_to_path(&pbuffer[rooted..]);
-                                        wz.set_val(());
-                                        changed |= true;
-                                    } else {
-                                        // A fully constant template makes the write request root
-                                        // cover the whole sink expression; nothing can be emitted
-                                        // below it. Same limitation as the variable arms.
-                                        trace!(target: "sink", "pure template within its request root, skipping");
-                                    }
-                                }
-                            }
-                            Err(f) => {
-                                trace!(target: "sink", "pattern guard rejected {:?}", f);
-                            }
-                        }
-                        self.scope.return_alloc(res);
-                    }
-                    if !prz.ascend_byte() { unreachable!() }
-                }
+            buffer.clear();
+            if let Tag::NewVar = unsafe { byte_item(*pattern.subsexpr().ptr) } {
+                // `$` accepts any result and nothing can refer to it, so the call is not evaluated.
+                buffer.extend_from_slice(unsafe { template.subsexpr().span().as_ref().unwrap() });
+            } else {
+                let mut res = match self.scope.eval(ExprSource::new(call.subsexpr().ptr)) {
+                    Ok(res) => { res }
+                    Err(er) => { trace!(target: "pure", "err {}", er); continue }
+                };
+                trace!(target: "sink", "pure result '{}'", serialize(&res[..]));
+                // The result is still numbered in the sink expression's namespace, from where the
+                // call starts (#135), so it shares variables with the template and the pattern.
+                let result = ExprEnv::with_intro(0, call.v, Expr { ptr: res.as_mut_ptr() });
+                let accepted = unify(&mut vec![(pattern, result)]).is_ok_and(|bindings| {
+                    let mut out = mork_expr::VecSink(&mut buffer);
+                    mork_expr::apply_e_clears_stacks_and_cycles_check!(0, 0, 0, template.subsexpr(), &bindings, out, stack, assignments).2
+                });
+                self.scope.return_alloc(res);
+                if !accepted { continue }
             }
-
-            if prz.descend_to_existing_byte(item_byte(Tag::NewVar)) {
-                let ignored = &prz.path()[..prz.path().len()-1];
-                trace!(target: "sink", "ignored guard {}", serialize(ignored));
-                // `prz` is rooted at the top of the grafted input, so `ignored` is the
-                // absolute template path and has to be cut down to the write root the
-                // same way the var-ref arm below does. Writing it whole appended the
-                // template to the root rather than replacing it.
-                wz.move_to_path(&ignored[wz.root_prefix_path().len()..]);
-                wz.set_val(());
-                changed |= true;
-                prz.ascend_byte();
-            }
-            if let Some(first_byte) = prz.descend_first_byte() {
-                if let Tag::VarRef(k) = byte_item(first_byte) {
-                    let clen = prz.path().len();
-                    let mut rz = prz.fork_read_zipper().expect("focus path exists");
-                    'vals: while rz.to_next_val() {
-                        let p = rz.origin_path();
-                        trace!(target: "sink", "path {:?}", serialize(p));
-                        trace!(target: "sink", "path {:?}", serialize(&p[clen..]));
-
-                        let mut res = match self.scope.eval(ExprSource::new(&p[clen])) {
-                            Ok(res) => { res }
-                            Err(er) => { trace!(target: "pure", "err {}", er); continue 'vals }
-                        };
-
-                        trace!(target: "sink", "result {:?}", serialize(&res[..]));
-
-                        let varref = &prz.path()[..prz.path().len()-1];
-                        let ie = Expr { ptr: (&varref[0] as *const u8).cast_mut() };
-                        let mut oz = ExprZipper::new(Expr{ ptr: buffer.as_mut_ptr() });
-                        trace!(target: "sink", "ref guard '{}' var {:?} with '{}'", serialize(varref), k, serialize(&res[..]));
-                        // eval returns the result still numbered in the sink expression's
-                        // namespace, so it splices at that base (#135). The pattern is a bare
-                        // var-ref and introduces nothing, hence the template's own count.
-                        let base = ie.newvars() as u8;
-                        let os = ie.substitute_one_de_bruijn_at(k, base, Expr{ ptr: res.as_mut_ptr() }, &mut oz);
-                        unsafe { buffer.set_len(oz.loc) }
-                        trace!(target: "sink", "ref guard subs '{:?}'", serialize(&buffer[..oz.loc]));
-                        wz.move_to_path(&buffer[wz.root_prefix_path().len()..oz.loc]);
-                        wz.set_val(());
-                        changed |= true;
-                        self.scope.return_alloc(res);
-                    }
-                }
-                prz.ascend_byte();
-            }
-            true
-        });
+            trace!(target: "sink", "pure emitting '{}'", serialize(&buffer[..]));
+            wz.move_to_path(&buffer[root..]);
+            wz.set_val(());
+            changed = true;
+        }
         changed
     }
 }

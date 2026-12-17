@@ -251,6 +251,7 @@ use super::*;
     }
   
     let path = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join(".tmp").join("serialize_long.zip");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
   
     handle.serialize(&path).unwrap();
     let load = SharedMapping::deserialize(&path).unwrap();
@@ -261,7 +262,7 @@ use super::*;
     );
     load.to_bytes[0].0.read().unwrap().read_zipper().into_cata_side_effect(|_mask,_accs,val : Option<&ThinBytes>,_path|{
       match val {
-        Some(id) => core::assert!(unsafe {&(*id.as_raw_slice())[..]}.iter().all(|c| c.is_ascii_alphanumeric())),
+        Some(id) => core::assert!(unsafe {&*id.as_raw_slice()}.iter().all(|c| c.is_ascii_alphanumeric())),
         None => (),
       };
     });
@@ -275,6 +276,7 @@ use super::*;
   fn trivial_serialize() {
 
     let path = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join(".tmp").join("trivial_serialize.zip");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     
     const ALPHA_NUM : &'static [u8] = b"abcdefghijklmnopqrstuvwxyz\
                                         ABCDEFGHIJKLMNOPQRSTUVWXYZ\

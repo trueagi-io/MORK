@@ -30,7 +30,7 @@ use eval::EvalScope;
 use eval_ffi::{ExprSink, ExprSource};
 use mork_expr::macros::SerializableExpr;
 use crate::{expr, pure};
-use crate::space::ACT_PATH;
+use crate::space::act_path;
 
 #[derive(Eq, PartialEq, Debug)]
 pub enum WriteResourceRequest {
@@ -131,6 +131,17 @@ pub(crate) trait Sink {
     fn finalize<'w, 'a, 'k, It : Iterator<Item=WriteResource<'w, 'a, 'k>>>(&mut self, it: It) -> bool where 'a : 'w, 'k : 'w;
 }
 
+/// Return the prefix of the sink's template, rather than the prefix of the whole sink
+/// expression. A constant template has no proper prefix, so leave its final byte outside
+/// the requested root; the reduction sinks write paths below that root.
+fn sink_template_prefix(e: Expr, template_offset: usize) -> &'static [u8] {
+    let template = Expr { ptr: unsafe { e.ptr.add(template_offset) } };
+    unsafe { template.prefix().unwrap_or_else(|_| {
+        let span = template.span();
+        slice_from_raw_parts(template.ptr, span.len() - 1)
+    }).as_ref().unwrap() }
+}
+
 pub struct CompatSink { e: Expr, changed: bool }
 
 impl Sink for CompatSink {
@@ -154,24 +165,32 @@ impl Sink for CompatSink {
     }
 }
 
-pub struct AddSink { e: Expr, changed: bool }
-impl Sink for AddSink {
-    fn new(e: Expr) -> Self { AddSink { e, changed: false } }
+// Subtree algebra operates below the focus. Leave the last byte of a ground
+// target below the writer root for buffered sinks and for pruning removals.
+fn trie_sink_request(e: Expr, header_len: usize, leave_last_byte: bool) -> WriteResourceRequest {
+    let prefix = unsafe {
+        e.prefix().unwrap_or_else(|_| {
+            let span = e.span();
+            slice_from_raw_parts(e.ptr, span.len() - usize::from(leave_last_byte))
+        }).as_ref().unwrap()
+    };
+    WriteResourceRequest::BTM(&prefix[header_len..])
+}
+
+pub struct InPlaceSink<const ADD: bool> { e: Expr, changed: bool }
+impl<const ADD: bool> Sink for InPlaceSink<ADD> {
+    fn new(e: Expr) -> Self { Self { e, changed: false } }
     fn request(&self) -> impl Iterator<Item=WriteResourceRequest> {
-        let p = &unsafe { self.e.prefix().unwrap_or_else(|x| self.e.span()).as_ref().unwrap() }[3..];
-        trace!(target: "sink", "+ requesting {}", serialize(p));
-        std::iter::once(WriteResourceRequest::BTM(p))
+        std::iter::once(trie_sink_request(self.e, 4, !ADD))
     }
     fn sink<'w, 'a, 'k, It : Iterator<Item=WriteResource<'w, 'a, 'k>>>(&mut self, mut it: It, path: &[u8]) where 'a : 'w, 'k : 'w {
         let WriteResource::BTM(wz) = it.next().unwrap() else { unreachable!() };
-        let mpath = &path[3+wz.root_prefix_path().len()..];
-        trace!(target: "sink", "+ at '{}' sinking raw '{}'", serialize(wz.root_prefix_path()), serialize(path));
-        trace!(target: "sink", "+ sinking '{}'", serialize(mpath));
+        let mpath = &path[4+wz.root_prefix_path().len()..];
+        trace!(target: "sink", "{}I sinking '{}'", if ADD { "+" } else { "-" }, serialize(mpath));
         wz.move_to_path(mpath);
-        self.changed |= wz.set_val(()).is_none();
+        self.changed |= if ADD { wz.set_val(()).is_none() } else { wz.remove_val(true).is_some() };
     }
-    fn finalize<'w, 'a, 'k, It : Iterator<Item=WriteResource<'w, 'a, 'k>>>(&mut self, it: It) -> bool where 'a : 'w, 'k : 'w {
-        trace!(target: "sink", "+ finalizing");
+    fn finalize<'w, 'a, 'k, It : Iterator<Item=WriteResource<'w, 'a, 'k>>>(&mut self, _it: It) -> bool where 'a : 'w, 'k : 'w {
         self.changed
     }
 }
@@ -328,45 +347,34 @@ impl Sink for ACTSink {
     fn finalize<'w, 'a, 'k, It : Iterator<Item=WriteResource<'w, 'a, 'k>>>(&mut self, mut it: It) -> bool where 'a : 'w, 'k : 'w {
         trace!(target: "sink", "ACT finalizing");
         let _ = it.next().unwrap() else { unreachable!() };
-        pathmap::arena_compact::ArenaCompactTree::dump_from_zipper(
-            self.tmp.read_zipper(), |_v| 0, format!("{}{}.act", ACT_PATH, self.file)).map(|_tree| ());
+        let path = act_path(self.file);
+        pathmap::arena_compact::ArenaCompactTree::dump_from_zipper(self.tmp.read_zipper(), |_v| 0, &path)
+            .unwrap_or_else(|e| panic!("failed to write ACT {}: {e}", path.display()));
         true
     }
 }
 
-pub struct RemoveSink { e: Expr, remove: PathMap<()> }
-// perhaps more performant to graft, remove*, and graft back?
-impl Sink for RemoveSink {
-    fn new(e: Expr) -> Self { RemoveSink { e, remove: PathMap::new() } }
-    fn request(&self) ->  impl Iterator<Item=WriteResourceRequest> {
-        // !! we're never grabbing the full expression path, because then we don't have the ability to remove the root value
-        let p = &unsafe { self.e.prefix().unwrap_or_else(|x| { let s = self.e.span(); slice_from_raw_parts(self.e.ptr, s.len() - 1) }).as_ref().unwrap() }[3..];
-        trace!(target: "sink", "- requesting {}", serialize(p));
-        std::iter::once(WriteResourceRequest::BTM(p))
+pub struct BufferedSink<const ADD: bool> { e: Expr, pending: PathMap<()> }
+impl<const ADD: bool> Sink for BufferedSink<ADD> {
+    fn new(e: Expr) -> Self { Self { e, pending: PathMap::new() } }
+    fn request(&self) -> impl Iterator<Item=WriteResourceRequest> {
+        std::iter::once(trie_sink_request(self.e, 3, true))
     }
     fn sink<'w, 'a, 'k, It : Iterator<Item=WriteResource<'w, 'a, 'k>>>(&mut self, mut it: It, path: &[u8]) where 'a : 'w, 'k : 'w {
         let WriteResource::BTM(wz) = it.next().unwrap() else { unreachable!() };
         let mpath = &path[3+wz.root_prefix_path().len()..];
-        trace!(target: "sink", "- at '{}' sinking raw '{}'", serialize(wz.root_prefix_path()), serialize(path));
-        trace!(target: "sink", "- sinking '{}'", serialize(mpath));
-        self.remove.insert(mpath, ());
+        trace!(target: "sink", "{} sinking '{}'", if ADD { "+" } else { "-" }, serialize(mpath));
+        self.pending.insert(mpath, ());
     }
     fn finalize<'w, 'a, 'k, It : Iterator<Item=WriteResource<'w, 'a, 'k>>>(&mut self, mut it: It) -> bool where 'a : 'w, 'k : 'w {
+        if self.pending.is_empty() { return false }
         let WriteResource::BTM(wz) = it.next().unwrap() else { unreachable!() };
         wz.reset();
-        trace!(target: "sink", "- finalizing by subtracting {} at '{}'", self.remove.val_count(), serialize(wz.origin_path()));
-        // match self.remove.remove(&[]) {
-        //     None => {}
-        //     Some(s) => {
-        //         println!("has root");
-        //         wz.remove_val(true);
-        //         println!("val not removed");
-        //     }
-        // }
-        match wz.subtract_into(&self.remove.read_zipper(), true) {
-            AlgebraicStatus::Element => { true }
-            AlgebraicStatus::Identity => { false }
-            AlgebraicStatus::None => { true } // GOAT maybe not?
+        if ADD {
+            wz.join_into(&self.pending.read_zipper()) == AlgebraicStatus::Element
+        } else {
+            // None also means the destination was already empty.
+            wz.child_count() != 0 && wz.subtract_into(&self.pending.read_zipper(), true) != AlgebraicStatus::Identity
         }
     }
 }
@@ -505,15 +513,12 @@ impl Sink for WASMSink {
 
         WASMSink { e, skip: 1 + 1+4 + program_e.span().len(), changed: false, module, store, instance }
     }
-    fn request(&self) -> impl Iterator<Item=&'static [u8]> {
-        // let p = &unsafe { self.e.prefix().unwrap_or_else(|x| { let s = self.e.span(); slice_from_raw_parts(self.e.ptr, s.len() - 1) }).as_ref().unwrap() }[self.skip..];
-        // trace!(target: "sink", "wasm requesting {}", serialize(p));
-        // std::iter::once(p)
+    fn request(&self) -> impl Iterator<Item=WriteResourceRequest> {
         static empty: [u8; 0] = [];
-        std::iter::once(&empty[..])
+        std::iter::once(WriteResourceRequest::BTM(&empty[..]))
     }
-    fn sink<'w, 'a, 'k, It: Iterator<Item=&'w mut WriteZipperUntracked<'a, 'k, ()>>>(&mut self, mut it: It, path: &[u8]) where 'a : 'w, 'k : 'w {
-        let mut wz = it.next().unwrap();
+    fn sink<'w, 'a, 'k, It: Iterator<Item=WriteResource<'w, 'a, 'k>>>(&mut self, mut it: It, path: &[u8]) where 'a : 'w, 'k : 'w {
+        let WriteResource::BTM(wz) = it.next().unwrap() else { unreachable!() };
         let mpath = &path[self.skip+wz.root_prefix_path().len()..];
         trace!(target: "sink", "wasm at '{}' sinking raw '{}'", serialize(wz.root_prefix_path()), serialize(path));
         trace!(target: "sink", "wasm input '{}'", serialize(mpath));
@@ -525,7 +530,9 @@ impl Sink for WASMSink {
                 let omem = self.instance.get_memory(&mut self.store, "out").unwrap().data(&mut self.store);
                 let ospan = unsafe { Expr{ ptr: omem.as_ptr().cast_mut() }.span().as_ref().unwrap() };
                 trace!(target: "sink", "wasm output '{}'", serialize(ospan));
-                wz.move_to_path(ospan);
+                let root_len = wz.root_prefix_path().len();
+                debug_assert!(ospan.starts_with(wz.root_prefix_path()));
+                wz.move_to_path(&ospan[root_len..]);
                 self.changed |= wz.set_val(()).is_none();
             }
             Err(e) => {
@@ -534,7 +541,7 @@ impl Sink for WASMSink {
         }
 
     }
-    fn finalize<'w, 'a, 'k, It: Iterator<Item=&'w mut WriteZipperUntracked<'a, 'k, ()>>>(&mut self, mut it: It) -> bool where 'a : 'w, 'k : 'w  {
+    fn finalize<'w, 'a, 'k, It: Iterator<Item=WriteResource<'w, 'a, 'k>>>(&mut self, _it: It) -> bool where 'a : 'w, 'k : 'w  {
         trace!(target: "sink", "wasm finalizing");
         self.changed
     }
@@ -550,7 +557,7 @@ impl Sink for CountSink {
         CountSink { e, unique: PathMap::new() }
     }
     fn request(&self) ->  impl Iterator<Item=WriteResourceRequest> {
-        let p = &unsafe { self.e.prefix().unwrap_or_else(|x| { let s = self.e.span(); slice_from_raw_parts(self.e.ptr, s.len() - 1) }).as_ref().unwrap() }[7..];
+        let p = sink_template_prefix(self.e, 7);
         trace!(target: "sink", "count requesting {}", serialize(p));
         std::iter::once(WriteResourceRequest::BTM(p))
     }
@@ -586,7 +593,7 @@ impl Sink for CountSink {
                 if descended == cnt_str.len() {
                     let fixed = &prz.path()[..prz.path().len()-(1+cnt_str.len())];
                     trace!(target: "sink", "fixed guard {}", serialize(fixed));
-                    wz.move_to_path(fixed);
+                    wz.move_to_path(&fixed[wz.root_prefix_path().len()..]);
                     wz.set_val(());
                     changed |= true;
                 }
@@ -595,13 +602,13 @@ impl Sink for CountSink {
             if prz.descend_to_existing_byte(item_byte(Tag::NewVar)) {
                 let ignored = &prz.path()[..prz.path().len()-1];
                 trace!(target: "sink", "ignored guard {}", serialize(ignored));
-                wz.move_to_path(ignored);
+                wz.move_to_path(&ignored[wz.root_prefix_path().len()..]);
                 wz.set_val(());
                 changed |= true;
                 prz.ascend_byte();
             } 
-            if prz.descend_first_byte() {
-                if let Tag::VarRef(k) = byte_item(prz.path()[prz.path().len()-1]) {
+            if let Some(first_byte) = prz.descend_first_byte() {
+                if let Tag::VarRef(k) = byte_item(first_byte) {
                     let mut cntv = vec![item_byte(Tag::SymbolSize(cnt_str.len() as _))];
                     cntv.extend_from_slice(cnt_str.as_bytes());
                     let varref = &prz.path()[..prz.path().len()-1];
@@ -629,7 +636,7 @@ impl Sink for HashSink {
         Self { e, unique: PathMap::new() }
     }
     fn request(&self) ->  impl Iterator<Item=WriteResourceRequest> {
-        let p = &unsafe { self.e.prefix().unwrap_or_else(|x| { let s = self.e.span(); slice_from_raw_parts(self.e.ptr, s.len() - 1) }).as_ref().unwrap() }[6..];
+        let p = sink_template_prefix(self.e, 6);
         trace!(target: "sink", "hash requesting {}", serialize(p));
         std::iter::once(WriteResourceRequest::BTM(p))
     }
@@ -665,7 +672,7 @@ impl Sink for HashSink {
                 loop {
                     let clen = prz.origin_path().len();
 
-                    let hash = prz.fork_read_zipper().hash();
+                    let hash = prz.fork_read_zipper().expect("focus path exists").hash();
 
                     let cnt_str = hash.to_be_bytes();
                     trace!(target: "sink", "'{}' and under {}", serialize(prz.origin_path()), hash);
@@ -675,7 +682,7 @@ impl Sink for HashSink {
                     if fixed_number == &cnt_str[..] {
                         let fixed = &prz.origin_path()[..prz.origin_path().len()-(1+size as usize)];
                         trace!(target: "sink", "fixed payload {}", serialize(fixed));
-                        wz.move_to_path(fixed);
+                        wz.move_to_path(&fixed[wz.root_prefix_path().len()..]);
                         wz.set_val(());
                         changed |= true;
                     }
@@ -688,14 +695,14 @@ impl Sink for HashSink {
             if prz.descend_to_existing_byte(item_byte(Tag::NewVar)) {
                 let ignored = &prz.path()[..prz.path().len()-1];
                 trace!(target: "sink", "ignored guard {}", serialize(ignored));
-                wz.move_to_path(ignored);
+                wz.move_to_path(&ignored[wz.root_prefix_path().len()..]);
                 wz.set_val(());
                 changed |= true;
                 prz.ascend_byte();
             }
-            if prz.descend_first_byte() {
-                if let Tag::VarRef(k) = byte_item(prz.path()[prz.path().len()-1]) {
-                    let hash = prz.fork_read_zipper().hash();
+            if let Some(first_byte) = prz.descend_first_byte() {
+                if let Tag::VarRef(k) = byte_item(first_byte) {
+                    let hash = prz.fork_read_zipper().expect("focus path exists").hash();
                     let cnt_str = hash.to_be_bytes();
 
                     let mut cntv = vec![item_byte(Tag::SymbolSize(cnt_str.len() as _))];
@@ -726,7 +733,7 @@ impl Sink for AndSink {
         Self { e, unique: PathMap::new() }
     }
     fn request(&self) ->  impl Iterator<Item=WriteResourceRequest> {
-        let p = &unsafe { self.e.prefix().unwrap_or_else(|x| { let s = self.e.span(); slice_from_raw_parts(self.e.ptr, s.len() - 1) }).as_ref().unwrap() }[5..];
+        let p = sink_template_prefix(self.e, 5);
         trace!(target: "sink", "and requesting {}", serialize(p));
         std::iter::once(WriteResourceRequest::BTM(p))
     }
@@ -764,7 +771,7 @@ impl Sink for AndSink {
                     let mut total = !0u8;
                     let clen = prz.origin_path().len();
 
-                    let mut rz = prz.fork_read_zipper();
+                    let mut rz = prz.fork_read_zipper().expect("focus path exists");
                     while rz.to_next_val() {
                         let p = rz.origin_path();
                         trace!(target: "sink", "path number {:?}", serialize(&p[clen..]));
@@ -778,7 +785,7 @@ impl Sink for AndSink {
                     if fixed_number == &cnt_str[..] {
                         let fixed = &prz.origin_path()[..prz.origin_path().len()-(1+size as usize)];
                         trace!(target: "sink", "fixed payload {}", serialize(fixed));
-                        wz.move_to_path(fixed);
+                        wz.move_to_path(&fixed[wz.root_prefix_path().len()..]);
                         wz.set_val(());
                         changed |= true;
                     }
@@ -791,16 +798,16 @@ impl Sink for AndSink {
             if prz.descend_to_existing_byte(item_byte(Tag::NewVar)) {
                 let ignored = &prz.path()[..prz.path().len()-1];
                 trace!(target: "sink", "ignored guard {}", serialize(ignored));
-                wz.move_to_path(ignored);
+                wz.move_to_path(&ignored[wz.root_prefix_path().len()..]);
                 wz.set_val(());
                 changed |= true;
                 prz.ascend_byte();
             }
-            if prz.descend_first_byte() {
-                if let Tag::VarRef(k) = byte_item(prz.path()[prz.path().len()-1]) {
+            if let Some(first_byte) = prz.descend_first_byte() {
+                if let Tag::VarRef(k) = byte_item(first_byte) {
                     let mut total = !0u8;
                     let clen = prz.path().len();
-                    let mut rz = prz.fork_read_zipper();
+                    let mut rz = prz.fork_read_zipper().expect("focus path exists");
                     while rz.to_next_val() {
                         let p = rz.origin_path();
                         trace!(target: "sink", "and path {:?}", serialize(p));
@@ -836,7 +843,7 @@ impl Sink for SumSink {
         SumSink { e, unique: PathMap::new() }
     }
     fn request(&self) ->  impl Iterator<Item=WriteResourceRequest> {
-        let p = &unsafe { self.e.prefix().unwrap_or_else(|x| { let s = self.e.span(); slice_from_raw_parts(self.e.ptr, s.len() - 1) }).as_ref().unwrap() }[5..];
+        let p = sink_template_prefix(self.e, 5);
         trace!(target: "sink", "sum requesting {}", serialize(p));
         std::iter::once(WriteResourceRequest::BTM(p))
     }
@@ -873,7 +880,7 @@ impl Sink for SumSink {
                     let mut total = 0u32;
                     let clen = prz.origin_path().len();
 
-                    let mut rz = prz.fork_read_zipper();
+                    let mut rz = prz.fork_read_zipper().expect("focus path exists");
                     while rz.to_next_val() {
                         let p = rz.origin_path();
                         trace!(target: "sink", "path number {:?}", serialize(&p[clen..]));
@@ -887,7 +894,7 @@ impl Sink for SumSink {
                     if fixed_number == cnt_str.as_bytes() {
                         let fixed = &prz.origin_path()[..prz.origin_path().len()-(1+size as usize)];
                         trace!(target: "sink", "fixed payload {}", serialize(fixed));
-                        wz.move_to_path(fixed);
+                        wz.move_to_path(&fixed[wz.root_prefix_path().len()..]);
                         wz.set_val(());
                         changed |= true;
                     }
@@ -900,16 +907,16 @@ impl Sink for SumSink {
             if prz.descend_to_existing_byte(item_byte(Tag::NewVar)) {
                 let ignored = &prz.path()[..prz.path().len()-1];
                 trace!(target: "sink", "ignored guard {}", serialize(ignored));
-                wz.move_to_path(ignored);
+                wz.move_to_path(&ignored[wz.root_prefix_path().len()..]);
                 wz.set_val(());
                 changed |= true;
                 prz.ascend_byte();
             }
-            if prz.descend_first_byte() {
-                if let Tag::VarRef(k) = byte_item(prz.path()[prz.path().len()-1]) {
+            if let Some(first_byte) = prz.descend_first_byte() {
+                if let Tag::VarRef(k) = byte_item(first_byte) {
                     let mut total = 0u32;
                     let clen = prz.path().len();
-                    let mut rz = prz.fork_read_zipper();
+                    let mut rz = prz.fork_read_zipper().expect("focus path exists");
                     while rz.to_next_val() {
                         let p = rz.origin_path();
                         trace!(target: "sink", "path {:?}", serialize(p));
@@ -978,7 +985,7 @@ impl<Reduction : FloatReduction> Sink for FloatReductionSink<Reduction> {
         Self { e, unique: PathMap::new(), boo : PhantomData }
     }
     fn request(&self) ->  impl Iterator<Item=WriteResourceRequest> {
-        let p = &unsafe { self.e.prefix().unwrap_or_else(|x| { let s = self.e.span(); slice_from_raw_parts(self.e.ptr, s.len() - 1) }).as_ref().unwrap() }[2+Reduction::NAME.len()..];
+        let p = sink_template_prefix(self.e, 2 + Reduction::NAME.len());
         trace!(target: "sink", "{} requesting {}", Reduction::NAME, serialize(p));
         std::iter::once(WriteResourceRequest::BTM(p))
     }
@@ -1015,7 +1022,7 @@ impl<Reduction : FloatReduction> Sink for FloatReductionSink<Reduction> {
                     let mut total = Reduction::ACC;
                     let clen = prz.origin_path().len();
 
-                    let mut rz = prz.fork_read_zipper();
+                    let mut rz = prz.fork_read_zipper().expect("focus path exists");
                     while rz.to_next_val() {
                         let p = rz.origin_path();
                         trace!(target: "sink", "path number {:?}", serialize(&p[clen..]));
@@ -1029,7 +1036,7 @@ impl<Reduction : FloatReduction> Sink for FloatReductionSink<Reduction> {
                     if fixed_number == min_str.as_bytes() {
                         let fixed = &prz.origin_path()[..prz.origin_path().len()-(1+size as usize)];
                         trace!(target: "sink", "fixed payload {}", serialize(fixed));
-                        wz.move_to_path(fixed);
+                        wz.move_to_path(&fixed[wz.root_prefix_path().len()..]);
                         wz.set_val(());
                         changed |= true;
                     }
@@ -1042,16 +1049,16 @@ impl<Reduction : FloatReduction> Sink for FloatReductionSink<Reduction> {
             if prz.descend_to_existing_byte(item_byte(Tag::NewVar)) {
                 let ignored = &prz.path()[..prz.path().len()-1];
                 trace!(target: "sink", "ignored guard {}", serialize(ignored));
-                wz.move_to_path(ignored);
+                wz.move_to_path(&ignored[wz.root_prefix_path().len()..]);
                 wz.set_val(());
                 changed |= true;
                 prz.ascend_byte();
             }
-            if prz.descend_first_byte() {
-                if let Tag::VarRef(k) = byte_item(prz.path()[prz.path().len()-1]) {
+            if let Some(first_byte) = prz.descend_first_byte() {
+                if let Tag::VarRef(k) = byte_item(first_byte) {
                     let mut total = Reduction::ACC;
                     let clen = prz.path().len();
-                    let mut rz = prz.fork_read_zipper();
+                    let mut rz = prz.fork_read_zipper().expect("focus path exists");
                     while rz.to_next_val() {
                         let p = rz.origin_path();
                         trace!(target: "sink", "path {:?}", serialize(p));
@@ -1092,20 +1099,7 @@ impl Sink for PureSink {
         PureSink { e, unique: PathMap::new(), scope }
     }
     fn request(&self) ->  impl Iterator<Item=WriteResourceRequest> {
-        // The root has to contain every path this sink writes, and what it writes are
-        // instantiations of the template alone. Taking the prefix of the whole
-        // `(pure <template> <pattern> <call>)` runs past the template and into the
-        // pattern and call whenever the template is constant, which leaves the root
-        // longer than what gets emitted. The template sits at offset 6, after
-        // `[Arity(4)][SymbolSize(4)]pure`.
-        let tpl = Expr { ptr: unsafe { self.e.ptr.add(6) } };
-        let p = unsafe { tpl.prefix().unwrap_or_else(|_| {
-            // A constant template is its own prefix, so keep the root one byte above
-            // it; the arms here emit at `absolute[root_prefix_path().len()..]` and need
-            // that to be non-empty.
-            let s = tpl.span();
-            slice_from_raw_parts(tpl.ptr, s.len() - 1)
-        }).as_ref().unwrap() };
+        let p = sink_template_prefix(self.e, 6);
         trace!(target: "sink", "pure requesting {}", serialize(p));
         std::iter::once(WriteResourceRequest::BTM(p))
     }
@@ -1147,7 +1141,7 @@ impl Sink for PureSink {
                 for b in prz.child_mask().and(&ByteMask(class)).iter() {
                     prz.descend_to_byte(b);
                     debug_assert!(prz.path_exists());
-                    let mut rz = prz.fork_read_zipper();
+                    let mut rz = prz.fork_read_zipper().expect("focus path exists");
                     'triples: while rz.to_next_val() {
                         // The value path is the concatenated (template pattern call) triple, the
                         // request having stripped `(pure`. `subterms` splits the run in place and
@@ -1215,10 +1209,10 @@ impl Sink for PureSink {
                 changed |= true;
                 prz.ascend_byte();
             }
-            if prz.descend_first_byte() {
-                if let Tag::VarRef(k) = byte_item(prz.path()[prz.path().len()-1]) {
+            if let Some(first_byte) = prz.descend_first_byte() {
+                if let Tag::VarRef(k) = byte_item(first_byte) {
                     let clen = prz.path().len();
-                    let mut rz = prz.fork_read_zipper();
+                    let mut rz = prz.fork_read_zipper().expect("focus path exists");
                     'vals: while rz.to_next_val() {
                         let p = rz.origin_path();
                         trace!(target: "sink", "path {:?}", serialize(p));
@@ -1288,7 +1282,8 @@ impl Sink for Z3Sink {
 }
 
 
-pub enum ASink { AddSink(AddSink), RemoveSink(RemoveSink), HeadSink(HeadTailSink<true>), TailSink(HeadTailSink<false>), CountSink(CountSink), HashSink(HashSink), SumSink(SumSink), AndSink(AndSink), ACTSink(ACTSink),
+pub enum ASink { AddSink(BufferedSink<true>), RemoveSink(BufferedSink<false>),
+    AddInPlace(InPlaceSink<true>), RemoveInPlace(InPlaceSink<false>), HeadSink(HeadTailSink<true>), TailSink(HeadTailSink<false>), CountSink(CountSink), HashSink(HashSink), SumSink(SumSink), AndSink(AndSink), ACTSink(ACTSink),
     #[cfg(feature = "wasm")]
     WASMSink(WASMSink),
     #[cfg(feature = "grounding")]
@@ -1313,9 +1308,13 @@ impl ASink {
 impl Sink for ASink {
     fn new(e: Expr) -> Self {
         if unsafe { *e.ptr == item_byte(Tag::Arity(2)) && *e.ptr.offset(1) == item_byte(Tag::SymbolSize(1)) && *e.ptr.offset(2) == b'-' } {
-            ASink::RemoveSink(RemoveSink::new(e))
+            ASink::RemoveSink(BufferedSink::new(e))
         } else if unsafe { *e.ptr == item_byte(Tag::Arity(2)) && *e.ptr.offset(1) == item_byte(Tag::SymbolSize(1)) && *e.ptr.offset(2) == b'+' } {
-            ASink::AddSink(AddSink::new(e))
+            ASink::AddSink(BufferedSink::new(e))
+        } else if unsafe { *e.ptr == item_byte(Tag::Arity(2)) && *e.ptr.offset(1) == item_byte(Tag::SymbolSize(2)) && *e.ptr.offset(2) == b'+' && *e.ptr.offset(3) == b'I' } {
+            ASink::AddInPlace(InPlaceSink::new(e))
+        } else if unsafe { *e.ptr == item_byte(Tag::Arity(2)) && *e.ptr.offset(1) == item_byte(Tag::SymbolSize(2)) && *e.ptr.offset(2) == b'-' && *e.ptr.offset(3) == b'I' } {
+            ASink::RemoveInPlace(InPlaceSink::new(e))
         } else if unsafe { *e.ptr == item_byte(Tag::Arity(2)) && *e.ptr.offset(1) == item_byte(Tag::SymbolSize(1)) && *e.ptr.offset(2) == b'U' } {
             ASink::USink(USink::new(e))
         } else if unsafe { *e.ptr == item_byte(Tag::Arity(2)) && *e.ptr.offset(1) == item_byte(Tag::SymbolSize(2)) && *e.ptr.offset(2) == b'A' && *e.ptr.offset(3) == b'U' } {
@@ -1380,6 +1379,8 @@ impl Sink for ASink {
         gen move {
             match self {
                 ASink::AddSink(s) => { for i in s.request().into_iter() { yield i } }
+                ASink::AddInPlace(s) => { for i in s.request().into_iter() { yield i } }
+                ASink::RemoveInPlace(s) => { for i in s.request().into_iter() { yield i } }
                 ASink::USink(s) => { for i in s.request().into_iter() { yield i } }
                 ASink::AUSink(s) => { for i in s.request().into_iter() { yield i } }
                 ASink::RemoveSink(s) => { for i in s.request().into_iter() { yield i } }
@@ -1407,6 +1408,8 @@ impl Sink for ASink {
     fn sink<'w, 'a, 'k, It : Iterator<Item=WriteResource<'w, 'a, 'k>>>(&mut self, it: It, path: &[u8]) where 'a : 'w, 'k : 'w {
         match self {
             ASink::AddSink(s) => { s.sink(it, path) }
+            ASink::AddInPlace(s) => { s.sink(it, path) }
+            ASink::RemoveInPlace(s) => { s.sink(it, path) }
             ASink::USink(s) => { s.sink(it, path) }
             ASink::AUSink(s) => { s.sink(it, path) }
             ASink::RemoveSink(s) => { s.sink(it, path) }
@@ -1434,6 +1437,8 @@ impl Sink for ASink {
     fn finalize<'w, 'a, 'k, It : Iterator<Item=WriteResource<'w, 'a, 'k>>>(&mut self, it: It) -> bool where 'a : 'w, 'k : 'w {
         match self {
             ASink::AddSink(s) => { s.finalize(it) }
+            ASink::AddInPlace(s) => { s.finalize(it) }
+            ASink::RemoveInPlace(s) => { s.finalize(it) }
             ASink::USink(s) => { s.finalize(it) }
             ASink::AUSink(s) => { s.finalize(it) }
             ASink::RemoveSink(s) => { s.finalize(it) }

@@ -1,17 +1,21 @@
-#![feature(string_from_utf8_lossy_owned)]
+#![feature(string_from_utf8_lossy_owned, coroutine_trait)]
 
 use mork::{expr, prefix, sexpr, space};
-use mork::space::{transitions, unifications, writes, Space, ACT_PATH};
+use mork::space::{act_path, transitions, unifications, writes, Space};
 use mork_frontend::bytestring_parser::Parser;
 use mork_expr::{item_byte, serialize, SourceItem, Tag};
 use pathmap::PathMap;
-use pathmap::zipper::{Zipper, ZipperAbsolutePath, ZipperIteration, ZipperMoving};
+use pathmap::zipper::{Zipper, ZipperAbsolutePath, ZipperIteration, ZipperMoving, ZipperPath};
 use std::collections::{BTreeSet, HashSet};
 use std::time::Instant;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::hash::{Hash, Hasher};
-use std::io::{BufRead, Read};
+use std::io::{self, BufRead, Read, BufReader, BufWriter, Write};
+use std::fs::{self, File};
+use std::path::Path;
+use std::ops::{Coroutine, CoroutineState};
+use std::pin::Pin;
 use std::ops::Add;
 // use std::future::Future;
 // use std::task::Poll;
@@ -1189,6 +1193,38 @@ fn sink_pure_quote_collapse_symbol() {
     assert_eq!(res, "(myconcat _foo_bar)\n");
 }
 
+fn sink_pure_multiple_quotes() {
+    let mut s = Space::new();
+
+    // A quote copies its argument into the sink, and the evaluator has to step over that
+    // argument as well. When it doesn't, whatever follows the quote is read from inside the
+    // quoted term: a quoted symbol gets read a second time in place of its sibling (exec 0, 2
+    // and 3), and a quoted list gets evaluated as a call to its own head, which fails and
+    // drops the result (exec 1). A quote in last position hid this, as nothing is read after it.
+    const SPACE_EXPRS: &str = r#"
+(exec 0 (,) (O (pure $r $r (tuple Q0 (' a) (' b)))))
+(exec 1 (,) (O (pure $r $r (tuple Q1 (' (x y)) (' z)))))
+(exec 2 (,) (O (pure $r $r (tuple Q2 (tuple (' a)) b))))
+(exec 3 (,) (O (pure $r $r (tuple Q3 (' a) (reverse_symbol cb)))))
+    "#;
+
+    s.add_all_sexpr(SPACE_EXPRS.as_bytes()).unwrap();
+
+    let mut t0 = Instant::now();
+    let steps = s.metta_calculus(1000000000000000);
+    println!("elapsed {} steps {} size {}", t0.elapsed().as_millis(), steps, s.btm.val_count());
+
+    let mut v = vec![];
+    s.dump_sexpr(expr!(s, "$"), expr!(s, "_1"), &mut v);
+    let dumped = String::from_utf8_lossy_owned(v);
+    let mut lines: Vec<&str> = dumped.lines().filter(|l| !l.is_empty()).collect();
+    lines.sort();
+    let res = lines.join("\n");
+
+    println!("result: {res}");
+    assert_eq!(res, "(Q0 a b)\n(Q1 (x y) z)\n(Q2 (a) b)\n(Q3 a bc)");
+}
+
 fn sink_pure_explode_collapse_ident() {
     let mut s = Space::new();
 
@@ -1432,7 +1468,7 @@ fn sink_hash_expr() {
     let res = String::from_utf8_lossy_owned(v);
 
     println!("result: {res}");
-    assert_eq!(res, "(result XoicVnQv2bk)\n(result tspt4QCdRB8)\n");
+    assert_eq!(res, "(result -Egab4rQ3Nc)\n(result ru8oOBGFlq0)\n");
 }
 
 fn sink_even_half() {
@@ -2081,7 +2117,7 @@ fn source_act_two_bipolar_equal_crossed() {
     "#;
 
         act_s.add_all_sexpr(SPACE_EXPRS.as_bytes()).unwrap();
-        act_s.backup_tree(format!("{ACT_PATH}two_bipolar_equal_crossed.act")).unwrap();
+        act_s.backup_tree(act_path("two_bipolar_equal_crossed")).unwrap();
     };
 
     let mut s = Space::new();
@@ -2113,7 +2149,7 @@ fn source_space_act_two_bipolar_equal_crossed() {
     "#;
 
         act_s.add_all_sexpr(SPACE_EXPRS.as_bytes()).unwrap();
-        act_s.backup_tree(format!("{ACT_PATH}space_two_bipolar_equal_crossed.act")).unwrap();
+        act_s.backup_tree(act_path("space_two_bipolar_equal_crossed")).unwrap();
     };
 
     let mut s = Space::new();
@@ -2586,6 +2622,43 @@ fn sink_add_remove_var() {
     println!("result: {res}");
     assert!(!res.contains("(foo a)\n"));
     assert!(res.contains("(bar a)\n"));
+}
+
+fn sink_in_place_move() {
+    let mut s = Space::new();
+    s.add_all_sexpr(br#"
+        (src a one) (src a two) (src b three) (dst b) keep
+        (exec 0 (I (BTM (src $key $value)))
+                (O (-I (src $key $value)) (+I (dst $key)) (-I missing)))
+    "#).unwrap();
+    assert_eq!(s.metta_calculus(1), 1);
+
+    let mut output = Vec::new();
+    s.dump_all_sexpr(&mut output).unwrap();
+    assert_eq!(
+        set_from_newlines(std::str::from_utf8(&output).unwrap()),
+        set_from_newlines("(dst a)\n(dst b)\nkeep"),
+    );
+}
+
+fn sink_in_place_order() {
+    let mut s = Space::new();
+    s.add_all_sexpr(br#"
+        start
+        (exec 0 (, start)
+                (O (+ keep) (-I keep)
+                   (- drop) (+I drop)
+                   (-I on) (+I on)
+                   (+I off) (-I off)))
+    "#).unwrap();
+    assert_eq!(s.metta_calculus(1), 1);
+
+    let mut output = Vec::new();
+    s.dump_all_sexpr(&mut output).unwrap();
+    assert_eq!(
+        set_from_newlines(std::str::from_utf8(&output).unwrap()),
+        set_from_newlines("start\nkeep\non"),
+    );
 }
 
 fn sink_odd_even_sort() {
@@ -3106,7 +3179,7 @@ fn sink_act_readback() {
 
     {
         let mut s = Space::new();
-        s.restore_tree(format!("{}sink_act_readback.act", ACT_PATH));
+        s.restore_tree(act_path("sink_act_readback")).unwrap();
         let mut v = vec![];
         s.dump_all_sexpr(&mut v).unwrap();
         let res = String::from_utf8_lossy_owned(v);
@@ -3134,7 +3207,7 @@ fn sink_act_mixed_readback() {
 
     {
         let mut s = Space::new();
-        s.restore_tree(format!("{}sink_act_mixed_readback.act", ACT_PATH));
+        s.restore_tree(act_path("sink_act_mixed_readback")).unwrap();
         let mut v = vec![];
         s.dump_all_sexpr(&mut v).unwrap();
         let res = String::from_utf8_lossy_owned(v);
@@ -3363,6 +3436,27 @@ fn sink_hexlife_symbolic() {
     // assert_eq!(res, "stupid\n")
 }
 
+fn transform_io_many_arguments() {
+    let mut s = Space::new();
+
+    s.add_all_sexpr(b"
+        (in a)
+        (in b)
+        (exec 0 (I (BTM (in $x)))
+                (O
+                    (pure (out (! $a)) $a (' $x))
+                    (pure (out (? $b)) $b (' $x))
+                )
+        )
+    ");
+    s.metta_calculus(100);
+    let mut out = String::new();
+    s.dump_all_sexpr(unsafe { out.as_mut_vec() });
+
+    assert_eq!("(in a)\n(in b)\n(out (! a))\n(out (! b))\n(out (? a))\n(out (? b))\n", &out);
+}
+
+
 fn bench_sink_hexlife_axial() {
     let mut s = Space::new();
 
@@ -3557,6 +3651,39 @@ fn sink_wasm_add() {
     // assert_eq!(res, "(1 x P)\n(2 x P)\n(3 x P)\n(1 y P)\n(2 y P)\n(3 y P)\n(1 x Q)\n")
 }
 
+fn bench_trie_move() {
+    use std::fmt::Write as _;
+
+    let mut input = String::new();
+    let mut expected = String::new();
+    for group in 0..1024 {
+        for key in 0..256 {
+            writeln!(input, "(src {group:03x} {key:02x})").unwrap();
+            writeln!(expected, "(dst {group:03x} {key:02x})").unwrap();
+            if key % 2 == 0 {
+                writeln!(input, "(dst {group:03x} {key:02x})").unwrap();
+            }
+        }
+    }
+    let expected = set_from_newlines(&expected);
+
+    for (remove, add) in [("-", "+"), ("-", "+I"), ("-I", "+"), ("-I", "+I")] {
+        let mut s = Space::new();
+        s.add_all_sexpr(input.as_bytes()).unwrap();
+        let rule = format!("(exec 0 (, (src $g $k)) (O ({remove} (src $g $k)) ({add} (dst $g $k))))");
+        s.add_all_sexpr(rule.as_bytes()).unwrap();
+
+        let start = Instant::now();
+        let steps = s.metta_calculus(1);
+        let elapsed = start.elapsed();
+        assert_eq!(steps, 1);
+        let mut output = Vec::new();
+        s.dump_all_sexpr(&mut output).unwrap();
+        assert!(set_from_newlines(std::str::from_utf8(&output).unwrap()) == expected, "wrong space for {remove} {add}");
+        println!("move {remove} {add} in {} µs", elapsed.as_micros());
+    }
+}
+
 fn bench_sink_odd_even_sort(elements: usize) {
     let mut s = Space::new();
     const SPACE_EXPRS: &str = r#"
@@ -3740,7 +3867,7 @@ fn bench_logic_query_act() {
 
     // let mut expr_buf = vec![];
     // std::fs::File::open(format!("{PROJECT_PATH}/resources/big.act")).unwrap().read_to_end(&mut expr_buf).unwrap();
-    std::fs::copy(format!("{PROJECT_PATH}/resources/big.act"), format!("{}big.act", ACT_PATH));
+    std::fs::copy(format!("{PROJECT_PATH}/resources/big.act"), act_path("big")).unwrap();
 
     let mut t0 = Instant::now();
     s.add_all_sexpr(b"(exec 0 (I (ACT big (axiom $x)) (ACT big (axiom $x))) (, (combined $x)))").unwrap();
@@ -5070,28 +5197,103 @@ fn json_upaths_smoke() {
 "#);
 }
 
-fn json_upaths<IPath: AsRef<std::path::Path>, OPath : AsRef<std::path::Path>>(json_path: IPath, upaths_path: OPath) {
-    println!("mmapping JSON file {:?}", json_path.as_ref().as_os_str());
-    println!("writing out unordered .paths file {:?}", upaths_path.as_ref().as_os_str());
-    let json_file = std::fs::File::open(json_path).unwrap();
-    let json_mmap = unsafe { memmap2::Mmap::map(&json_file).unwrap() };
-    let upaths_file = std::fs::File::create_new(upaths_path).unwrap();
-    let mut upaths_bufwriter = std::io::BufWriter::new(upaths_file);
+/// Read one expression at a time through the existing parser over an mmap.
+fn for_each_mm2(input: &Path, mut visit: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+    use mork_frontend::bytestring_parser::{Context, ParserError};
+    let file = File::open(input)?;
+    let mmap = if file.metadata()?.len() == 0 {
+        None
+    } else {
+        Some(unsafe { memmap2::Mmap::map(&file)? })
+    };
+    let bytes = mmap.as_deref().unwrap_or(&[]);
+    // Reserve address space for the parser's unchecked writes, but only commit
+    // pages actually touched by an expression. Inline encoding is at most 2x.
+    // A mapped slice is at most isize::MAX bytes, so doubling fits in usize.
+    let capacity = (bytes.len() * 2).max(1);
+    let mut buffer = memmap2::MmapOptions::new().len(capacity).no_reserve_swap().map_anon()?;
+    let symbols = mork_interning::SharedMapping::new();
+    let mut parser = mork::space::ParDataParser::new(&symbols);
+    let mut context = Context::new(bytes);
+    #[cfg(unix)]
+    let mut released = 0;
+    loop {
+        let mut zipper = mork_expr::ExprZipper::new(mork_expr::Expr { ptr: buffer.as_mut_ptr() });
+        let parsed = parser.sexpr(&mut context, &mut zipper);
+        context.variables.clear();
+        // Discard completed input pages in aligned batches; subsequent parsing
+        // only touches the suffix. The input file must stay unchanged.
+        #[cfg(unix)]
+        {
+            let end = context.loc / (8 * 1024 * 1024) * (8 * 1024 * 1024);
+            if end > released {
+                unsafe {
+                    mmap.as_ref().unwrap().unchecked_advise_range(
+                        memmap2::UncheckedAdvice::DontNeed, released, end - released,
+                    )?;
+                }
+                released = end;
+            }
+        }
+        match parsed {
+            Ok(()) => visit(&buffer[..zipper.loc])?,
+            Err(ParserError::InputFinished) if zipper.loc == 0 => return Ok(()),
+            Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData,
+                format!("mm2 byte {}: {error:?}", context.loc))),
+        }
+    }
+}
 
-    let mut s = Space::new();
-    let t0 = Instant::now();
-    let written = s.json_to_paths(&*json_mmap, &mut upaths_bufwriter).unwrap();
-    println!("written {written} in {} ms", t0.elapsed().as_millis());
-    // (zephy)
-    // mmapping JSON file "/home/adam/Downloads/G37S-9NQ.json"
-    // writing out unordered .paths file "G37S-9NQ.upaths"
-    // Ok(SerializationStats { bytes_out: 1415053, bytes_in: 12346358, path_count: 224769 })
-    // written 224769 in 193 ms
-    // (badbad)
-    // mmapping JSON file "/mnt/data/enwiki-20231220-pages-articles-links/cqls.json"
-    // writing out unordered .paths file "/mnt/data/enwiki-20231220-pages-articles-links/cqls.upaths"
-    // Ok(SerializationStats { bytes_out: 231708224, bytes_in: 808333425, path_count: 15969490 })
-    // written 15969490 in 17441 ms
+fn upaths_to_paths(
+    input: &Path,
+    output: &Path,
+    memory: usize,
+    temp_dir: &Path,
+) -> io::Result<usize> {
+    let target = tempfile::NamedTempFile::new_in(output.parent().unwrap_or(Path::new(".")))?;
+    let stats = {
+        let mut writer = BufWriter::new(target.as_file());
+        let stats = pathmap::paths_serialization::sort_paths(
+            BufReader::new(File::open(input)?),
+            &mut writer,
+            memory,
+            temp_dir,
+        )?;
+        writer.flush()?;
+        stats
+    };
+    target.persist(output).map_err(|e| e.error)?;
+    Ok(stats.path_count)
+}
+
+fn paths_to_act(input: &Path, output: &Path, memory: usize) -> io::Result<usize> {
+    let target = tempfile::NamedTempFile::new_in(output.parent().unwrap_or(Path::new(".")))?;
+    // Fingerprint/offset entries are 16 bytes; allow room for table capacity and metadata.
+    // Decoder and ACT writer buffers are additional.
+    let mut builder = pathmap::arena_compact::ACTOutputStream::with_cache_limit(
+        target.path(), memory / 64,
+    )?;
+    let stats = pathmap::paths_serialization::for_each_deserialized_path(
+        BufReader::new(File::open(input)?),
+        |_, path| builder.push(path),
+    )?;
+    drop(builder.finish()?);
+    target.persist(output).map_err(|e| e.error)?;
+    Ok(stats.path_count)
+}
+
+fn json_upaths(input: &Path, output: &Path) -> io::Result<usize> {
+    let file = File::open(input)?;
+    let mmap = unsafe { memmap2::Mmap::map(&file)? };
+    let target = tempfile::NamedTempFile::new_in(output.parent().unwrap_or(Path::new(".")))?;
+    let count = {
+        let mut writer = BufWriter::new(target.as_file());
+        let count = Space::new().json_to_paths(&mmap, &mut writer).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        writer.flush()?;
+        count
+    };
+    target.persist(output).map_err(|e| e.error)?;
+    Ok(count)
 }
 
 #[cfg(all(feature = "nightly"))]
@@ -6302,6 +6504,7 @@ enum Commands {
     },
     #[command(arg_required_else_help = true)]
     Run {
+        /// Input format is inferred from .mm2, .metta, .json, .upaths, .paths or .act.
         input_path: String,
         #[arg(long, default_value_t = 1000000000000000)]
         steps: usize,
@@ -6309,22 +6512,35 @@ enum Commands {
         instrumentation: usize,
         #[arg(long, default_value_t = false)]
         timing: bool,
+        /// Additional input; each file's extension selects its format.
         #[arg(long)]
         aux_path: Vec<String>,
+        /// Output format: .mm2/.metta, .upaths, .paths or .act. No extension or no file means MM2.
         output_path: Option<String>,
     },
+    /// Stream expressions through full unification and template application.
+    /// MM2/upaths preserve order and duplicates; paths/ACT produce sorted sets.
     #[command(arg_required_else_help = true)]
     Convert {
         #[arg(default_missing_value = "metta")]
         input_format: String,
         #[arg(default_missing_value = "metta")]
         output_format: String,
+        /// Expression in [arity] notation, e.g. '[3] p $ $'.
         #[arg(default_missing_value = "$")]
         pattern: String,
+        /// Expression in [arity] notation; _1, _2, ... refer to pattern variables.
         #[arg(default_missing_value = "_1")]
         template: String,
         #[arg(long, short='i', default_value_t = 1)]
         instrumentation: usize,
+        /// Memory budget in whole GiB for sorting and ACT line reuse.
+        /// Decoder paths and runtime overhead are additional.
+        #[arg(long, default_value_t = 1)]
+        xmx: usize,
+        /// Directory for sort runs and conversion intermediates (defaults to the system temporary directory).
+        #[arg(long)]
+        temp_dir: Option<std::path::PathBuf>,
         input_path: String,
         output_path: Option<String>
     }
@@ -6342,8 +6558,8 @@ fn main() {
             println!("WARNING running in debug, if unintentional, build with --release");
             let mut selected: BTreeSet<&str> = only.split(",").collect();
             if selected.remove("default") { selected.extend(&["taxi_lts", "counter_machine", "transitive", "clique", "finite_domain", "process_calculus", "tile_puzzle_states", "bfc"]) }
-            if selected.remove("all") { selected.extend(&["taxi_lts", "counter_machine", "transitive", "clique", "finite_domain", "process_calculus", "exponential", "exponential_fringe", "odd_even_sort", "logic_query", "tile_puzzle_states", "bfc"]) }
-            if selected.remove("sinks") { selected.extend(&["taxi_lts", "odd_even_sort"]) }
+            if selected.remove("all") { selected.extend(&["taxi_lts", "counter_machine", "transitive", "clique", "finite_domain", "process_calculus", "exponential", "exponential_fringe", "odd_even_sort", "trie_move", "logic_query", "tile_puzzle_states", "bfc"]) }
+            if selected.remove("sinks") { selected.extend(&["taxi_lts", "odd_even_sort", "trie_move"]) }
 
             for b in selected {
                 println!("=== benchmarking {} ===", b);
@@ -6356,6 +6572,7 @@ fn main() {
                     "exponential" => { exponential(32); }
                     "exponential_fringe" => { exponential_fringe(15); }
                     "odd_even_sort" => { bench_sink_odd_even_sort(2000); }
+                    "trie_move" => { bench_trie_move(); }
                     "logic_query" => { bench_logic_query() }
                     "logic_query_act" => { bench_logic_query_act() }
                     "flybase" => { bench_flybase() }
@@ -6367,6 +6584,8 @@ fn main() {
             }
         }
         Commands::Test { .. } => {
+            transform_io_many_arguments();
+
             #[cfg(not(debug_assertions))]
             println!("WARNING running in release or -O3, if unintentional, build without --release and with the alternative .cargo rustflags");
             // variables_in_priority();
@@ -6404,6 +6623,9 @@ fn main() {
             source_space_two_bipolar_equal_crossed();
             source_act_two_bipolar_equal_crossed();
             source_space_act_two_bipolar_equal_crossed();
+            sink_act_readback();
+            sink_act_mixed_readback();
+            source_sink_act_readback();
             source_cmp_eq();
             source_cmp_eq_var_constraint();
             source_cmp_ne();
@@ -6413,6 +6635,8 @@ fn main() {
             sink_odd_even_sort();
             sink_add_remove();
             sink_add_remove_var();
+            sink_in_place_move();
+            sink_in_place_order();
             sink_unify();
             sink_anti_unify();
             sink_head();
@@ -6435,6 +6659,7 @@ fn main() {
             sink_pure_dynamic_subformula();
             sink_pure_quoted_variable_identity();
             sink_pure_quote_collapse_symbol();
+            sink_pure_multiple_quotes();
             sink_pure_explode_collapse_ident();
             sink_pure_ignored_guard_addressing();
             sink_pure_compound_capture();
@@ -6450,13 +6675,6 @@ fn main() {
             parse_csv();
             parse_json();
 
-            #[cfg(target_os = "linux")]
-            sink_act_readback();
-            #[cfg(target_os = "linux")]
-            sink_act_mixed_readback();
-            #[cfg(target_os = "linux")]
-            source_sink_act_readback();
-
             #[cfg(feature = "z3")]
             sink_z3_basic();
             #[cfg(feature = "z3")]
@@ -6467,19 +6685,41 @@ fn main() {
             println!("WARNING running in debug, if unintentional, build with --release");
             let mut s = Space::new();
             s.timing = timing;
-            let f = std::fs::File::open(&input_path).unwrap();
-            let mmapf = unsafe { memmap2::Mmap::map(&f).unwrap() };
-            // Surface a load failure instead of running on a silently truncated space: the loader
-            // stops at the offending atom, so ignoring this reported success over a partial space.
-            if let Err(e) = s.add_all_sexpr(&*mmapf) {
-                eprintln!("{input_path}: {e}");
+            let output_format = output_path.as_ref().and_then(|p| Path::new(p).extension())
+                .and_then(OsStr::to_str).unwrap_or("mm2");
+            if !matches!(output_format, "mm2" | "metta" | "upaths" | "paths" | "act") {
+                eprintln!("unsupported run output format: {output_format}");
                 std::process::exit(1);
             }
-            for repeated_aux_path in &aux_path {
-                let f = std::fs::File::open(&repeated_aux_path).unwrap();
-                let mmapf = unsafe { memmap2::Mmap::map(&f).unwrap() };
-                if let Err(e) = s.add_all_sexpr(&*mmapf) {
-                    eprintln!("{repeated_aux_path}: {e}");
+            for input_path in std::iter::once(&input_path).chain(&aux_path) {
+                let input = Path::new(input_path);
+                let format = input.extension().and_then(OsStr::to_str).unwrap_or("mm2");
+                let result = (|| -> io::Result<()> {
+                    match format {
+                        "mm2" | "metta" | "json" => {
+                            let file = File::open(input)?;
+                            let mmap = if file.metadata()?.len() == 0 { None }
+                                else { Some(unsafe { memmap2::Mmap::map(&file)? }) };
+                            let bytes = mmap.as_deref().unwrap_or(&[]);
+                            match format {
+                                "json" => s.load_json(bytes),
+                                _ => s.add_all_sexpr(bytes),
+                            }.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                        }
+                        "upaths" | "paths" => {
+                            pathmap::paths_serialization::for_each_deserialized_path(
+                                BufReader::new(File::open(input)?),
+                                |_, path| { s.btm.insert(path, ()); Ok(()) },
+                            )?;
+                        }
+                        "act" => s.restore_tree(input)?,
+                        _ => return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                            format!("unsupported run input format: {format}"))),
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    eprintln!("{input_path}: {error}");
                     std::process::exit(1);
                 }
             }
@@ -6495,107 +6735,182 @@ fn main() {
                 let res = String::from_utf8_lossy_owned(v);
                 println!("result:\n{res}");
             } else {
-                let f = std::fs::File::create(&output_path.unwrap()).unwrap();
-                let mut w = std::io::BufWriter::new(f);
-                s.dump_all_sexpr(&mut w).unwrap();
+                let result = match output_format {
+                    "act" => s.backup_tree(output_path.as_ref().unwrap()),
+                    _ => (|| -> io::Result<()> {
+                        let mut writer = BufWriter::new(File::create(output_path.as_ref().unwrap())?);
+                        match output_format {
+                            "upaths" | "paths" => { pathmap::paths_serialization::serialize_paths(s.btm.read_zipper(), &mut writer)?; }
+                            _ => { s.dump_all_sexpr(&mut writer).map_err(io::Error::other)?; }
+                        }
+                        writer.flush()
+                    })(),
+                };
+                if let Err(error) = result {
+                    eprintln!("{}: {error}", output_path.as_ref().unwrap());
+                    std::process::exit(1);
+                }
             }
         }
-        Commands::Convert { input_format, output_format, pattern, template, instrumentation, input_path, output_path } => {
+        Commands::Convert { input_format, output_format, pattern, template, instrumentation, xmx, temp_dir, input_path, output_path } => {
             #[cfg(debug_assertions)]
             println!("WARNING running in debug, if unintentional, build with --release");
 
             let input_path_extension = input_path.rfind(".").map(|i| &input_path[i+1..]);
             if input_path_extension.unwrap_or("") != input_format.as_str() { println!("input format {} does not coincide with the extension {:?}", input_format, input_path_extension); }
-            let some_output_path = output_path.unwrap_or_else(|| format!("{}.{}", &input_path[..input_path.len()-input_path_extension.unwrap_or("").len()], output_format));
+            let some_output_path = output_path.unwrap_or_else(|| std::path::Path::new(&input_path).with_extension(&output_format).to_string_lossy().into_owned());
             let output_path_extension = some_output_path.rfind(".").map(|i| &some_output_path[i+1..]);
             if output_path_extension.unwrap_or("") != output_format.as_str() { println!("output format {} does not coincide with the extension {:?}", output_format, output_path_extension); }
 
-            match (input_format.as_str(), output_format.as_str()) {
-                ("metta", "metta" | "act" | "paths") => {
-                    let mut s = Space::new();
-                    let f = std::fs::File::open(&input_path).unwrap();
-                    let mmapf = unsafe { memmap2::Mmap::map(&f).unwrap() };
-                    if pattern == "$" && template == "_1" { s.add_all_sexpr(&*mmapf).unwrap(); }
-                    else { s.add_sexpr(&*mmapf, expr!(s, &*pattern), expr!(s, &*template)).unwrap(); }
-                    println!("done loading in memory");
-                    if instrumentation > 0 { println!("dumping {} expressions", s.btm.val_count()) }
-
-                    match output_format.as_str() {
-                        "metta" => {
-                            let f = std::fs::File::create(&some_output_path).unwrap();
-                            let mut w = std::io::BufWriter::new(f);
-                            s.dump_all_sexpr(&mut w).unwrap();
+            let result = (|| -> io::Result<usize> {
+                use mork_expr::{Expr, ExprEnv, VecSink};
+                match (input_format.as_str(), output_format.as_str()) {
+                    ("mm2" | "metta" | "json" | "upaths" | "paths" | "act",
+                     "mm2" | "metta" | "upaths" | "paths" | "act") => {}
+                    _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "unsupported conversion")),
+                }
+                if cfg!(feature = "interning") {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                        "streaming conversion requires inline symbols; rebuild without interning"));
+                }
+                if xmx == 0 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "--xmx must be at least 1 GiB"));
+                }
+                let memory = xmx.checked_mul(1024 * 1024 * 1024)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--xmx is too large"))?;
+                let input = Path::new(&input_path);
+                let output = Path::new(&some_output_path);
+                let identity = pattern == "$" && template == "_1";
+                let scratch = match (input_format.as_str(), output_format.as_str()) {
+                    ("json", _) | (_, "paths" | "act") =>
+                        Some(tempfile::tempdir_in(temp_dir.unwrap_or_else(std::env::temp_dir))?),
+                    _ => None,
+                };
+                let scratch_path = scratch.as_ref().map(tempfile::TempDir::path);
+                // JSON already has a streaming transcriber; feed its output through
+                // the same expression conversion as other serialized paths.
+                let json_paths;
+                let (format, input) = match input_format.as_str() {
+                    "json" => {
+                        json_paths = scratch_path.unwrap().join("json.upaths");
+                        json_upaths(input, &json_paths)?;
+                        ("upaths", json_paths.as_path())
+                    }
+                    format => (format, input),
+                };
+                match (format, output_format.as_str()) {
+                    ("paths", "act") if identity => return paths_to_act(input, output, memory),
+                    ("upaths", "paths") if identity => return upaths_to_paths(input, output, memory, scratch_path.unwrap()),
+                    _ => {}
+                }
+                let space = Space::new();
+                let pattern = expr!(space, &*pattern);
+                let template = expr!(space, &*template);
+                let pat_vars = pattern.newvars() as u8;
+                let (mut pairs, mut stack, mut assignments, mut transformed) =
+                    (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                let mut stream = |emit: &mut dyn FnMut(&[u8]) -> io::Result<()>| -> io::Result<usize> {
+                    let mut count = 0;
+                    let mut visit = |path: &[u8]| -> io::Result<()> {
+                        #[cfg(debug_assertions)]
+                        if !identity || matches!(output_format.as_str(), "mm2" | "metta") {
+                            mork_expr::validate_expression(path)?;
+                        }
+                        if identity {
+                            emit(path)?;
+                        } else {
+                            pairs.clear();
+                            pairs.push((ExprEnv::new(0, pattern), ExprEnv::new(1, Expr { ptr: path.as_ptr().cast_mut() })));
+                            let Ok(bindings) = mork_expr::unify(&mut pairs) else { return Ok(()) };
+                            let Some((oi, ni)) = mork_expr::pattern_cycles_and_intros(
+                                pat_vars, &bindings, &mut stack, &mut assignments,
+                            ) else { return Ok(()) };
+                            transformed.clear();
+                            let mut sink = VecSink(&mut transformed);
+                            if !mork_expr::apply_e_clears_stacks_and_cycles_check!(
+                                0, oi, ni, template, &bindings, sink, stack, assignments
+                            ).2 { return Ok(()) }
+                            emit(&transformed)?;
+                        }
+                        count += 1;
+                        Ok(())
+                    };
+                    match format {
+                        "mm2" | "metta" => for_each_mm2(input, &mut visit)?,
+                        "upaths" | "paths" => {
+                            pathmap::paths_serialization::for_each_deserialized_path(
+                                BufReader::new(File::open(input)?), |_, path| visit(path),
+                            )?;
                         }
                         "act" => {
-                            s.backup_tree(some_output_path);
+                            let tree = pathmap::arena_compact::ArenaCompactTree::open_mmap(input)?;
+                            let mut zipper = tree.read_zipper();
+                            while zipper.to_next_val() { visit(zipper.path())?; }
                         }
-                        "paths" => {
-                            s.backup_paths(some_output_path);
-                        }
-                        _ => { unreachable!() }
+                        _ => unreachable!(),
                     }
-                }
-                ("paths", "metta" | "act" | "paths") => {
-                    assert_eq!(pattern, "$"); // todo use streaming interface instead of deserialize_paths
-                    assert_eq!(template, "_1"); // todo
-                    let mut s = Space::new();
-                    s.restore_paths(&input_path);
-                    println!("done loading in memory");
-                    if instrumentation > 0 { println!("dumping {} expressions", s.btm.val_count()) }
-
-                    match output_format.as_str() {
-                        "metta" => {
-                            let f = std::fs::File::create(&some_output_path).unwrap();
-                            let mut w = std::io::BufWriter::new(f);
-                            s.dump_all_sexpr(&mut w).unwrap();
-                        }
-                        "act" => {
-                            s.backup_tree(some_output_path);
-                        }
-                        "paths" => { // todo can be streamed without loading into memory
-                            s.backup_paths(some_output_path);
-                        }
-                        _ => { unreachable!() }
+                    Ok(count)
+                };
+                let ordered = identity && matches!(format, "paths" | "act");
+                let directory = match (output_format.as_str(), ordered) {
+                    ("paths", false) | ("act", _) => scratch_path.unwrap(),
+                    _ => output.parent().unwrap_or(Path::new(".")),
+                };
+                let target = tempfile::NamedTempFile::new_in(directory)?;
+                let mut writer = BufWriter::new(target.as_file());
+                let count = match output_format.as_str() {
+                    "mm2" | "metta" => {
+                        // The existing text serializer ignores Write errors; serialize one
+                        // expression to memory, then propagate the actual file write error.
+                        let mut text = Vec::new();
+                        stream(&mut |path| {
+                            text.clear();
+                            Expr { ptr: path.as_ptr().cast_mut() }.serialize2(&mut text,
+                                |s| std::str::from_utf8(s).expect("MM2 symbols must be UTF-8"),
+                                |i, _| Expr::VARNAMES[i as usize]);
+                            text.push(b'\n');
+                            writer.write_all(&text)
+                        })?
                     }
-                }
-                ("json", "metta" | "act" | "paths") => {
-                    let mut s = Space::new();
-                    let f = std::fs::File::open(&input_path).unwrap();
-                    let mmapf = unsafe { memmap2::Mmap::map(&f).unwrap() };
-                    s.load_json(&*mmapf);
-                    println!("done loading in memory");
-                    if instrumentation > 0 { println!("dumping {} expressions", s.btm.val_count()) }
-
-                    match output_format.as_str() {
-                        "metta" => {
-                            let f = std::fs::File::create(&some_output_path).unwrap();
-                            let mut w = std::io::BufWriter::new(f);
-                            s.dump_sexpr(expr!(s, &*pattern), expr!(s, &*template), &mut w);
+                    "upaths" | "paths" | "act" => {
+                        let mut sink = pathmap::paths_serialization::paths_serialization_sink(&mut writer);
+                        stream(&mut |path| {
+                            if path.len() > u32::MAX as usize {
+                                unreachable!("expression exceeds .paths length limit");
+                            }
+                            // The sink consumes this slice before yielding and replaces it
+                            // before reading again on its next resume.
+                            let path = unsafe { std::mem::transmute::<&[u8], &'static [u8]>(path) };
+                            if let CoroutineState::Complete(result) = Pin::new(&mut sink).resume(Some(path)) {
+                                result?;
+                                unreachable!("paths serializer only completes successfully after receiving None");
+                            }
+                            Ok(())
+                        })?;
+                        match Pin::new(&mut sink).resume(None) {
+                            CoroutineState::Complete(result) => result?.path_count,
+                            CoroutineState::Yielded(_) => unreachable!(),
                         }
-                        "act" => {
-                            assert_eq!(pattern, "$"); // todo use streaming interface instead of deserialize_paths
-                            assert_eq!(template, "_1"); // todo
-                            s.backup_tree(some_output_path).unwrap();
-                        }
-                        "paths" => {
-                            assert_eq!(pattern, "$"); // todo use streaming interface instead of deserialize_paths
-                            assert_eq!(template, "_1"); // todo
-                            s.backup_paths(some_output_path).unwrap();
-                        }
-                        _ => { unreachable!() }
                     }
+                    _ => unreachable!(),
+                };
+                writer.flush()?;
+                drop(writer);
+                match (output_format.as_str(), ordered) {
+                    ("paths", false) => upaths_to_paths(target.path(), output, memory, scratch_path.unwrap()),
+                    ("act", true) => paths_to_act(target.path(), output, memory),
+                    ("act", false) => {
+                        let sorted = scratch_path.unwrap().join("intermediate.paths");
+                        upaths_to_paths(target.path(), &sorted, memory, scratch_path.unwrap())?;
+                        drop(target);
+                        paths_to_act(&sorted, output, memory)
+                    }
+                    _ => { target.persist(output).map_err(|e| e.error)?; Ok(count) }
                 }
-                ("json", "upaths") => {
-                    assert_eq!(pattern, "$");
-                    assert_eq!(template, "_1");
-                    // json upaths /mnt/data/enwiki-20231220-pages-articles-links/cqls.json /mnt/data/enwiki-20231220-pages-articles-links/cqls.upaths
-                    json_upaths(input_path, some_output_path);
-                }
-                // ("jsonl", "upaths") => {
-                //     #[cfg(all(feature = "nightly"))]
-                //     jsonl_upaths(input_path, some_output_path);
-                // }
-                (_, _) => { panic!("unsupported conversion") }
+            })();
+            match result {
+                Ok(count) => if instrumentation > 0 { println!("wrote {count} paths to {some_output_path}"); },
+                Err(error) => { eprintln!("conversion failed: {error}"); std::process::exit(1); }
             }
         }
     }

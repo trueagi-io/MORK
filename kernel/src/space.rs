@@ -7,9 +7,11 @@ use std::fs::File;
 use std::hint::unreachable_unchecked;
 use std::mem::MaybeUninit;
 use std::ops::{Coroutine, CoroutineState};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::ptr::{addr_of, null, null_mut, slice_from_raw_parts, slice_from_raw_parts_mut};
 use std::str::Utf8Error;
+use std::sync::LazyLock;
 use std::task::Poll;
 use std::time::Instant;
 use futures::StreamExt;
@@ -32,8 +34,20 @@ pub static mut transitions: usize = 0;
 pub static mut unifications: usize = 0;
 pub static mut writes: usize = 0;
 
-pub static ACT_PATH: &'static str = "/dev/shm/";
-// pub static ACT_PATH: &'static str = "/mnt/data/";
+/// Directory used by named ACT sources and sinks.
+pub static ACT_PATH: LazyLock<PathBuf> = LazyLock::new(|| {
+    match std::env::var_os("MORK_ACT_PATH").filter(|path| !path.is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None if cfg!(target_os = "linux") => PathBuf::from("/dev/shm"),
+        None => std::env::temp_dir(),
+    }
+});
+
+/// Resolve a resource name, appending the ACT suffix even when the name contains dots.
+pub fn act_path(name: &str) -> PathBuf {
+    // A leading separator in a resource name historically stayed relative to ACT_PATH.
+    ACT_PATH.join(format!("./{name}.act"))
+}
 
 /// The pattern's distinct variables as a synthetic expression of `n` `NewVar`s. Only the debug
 /// cross-check of [`mork_expr::pattern_cycles_and_intros`] applies it now; the live path needs no
@@ -266,9 +280,9 @@ impl <'a> Parser for ParDataParser<'a> {
         #[cfg(not(feature="interning"))]
         {
         let mut l = s.len();
+        debug_assert!(l <= 63, "symbols longer than 63 bytes are not supported");
         if l > 63 {
             self.truncated += 1;
-            // panic!("len greater than 63 bytes {}", std::str::from_utf8(s).unwrap_or(format!("{:?}", s).as_str()))
             l = 63
         }
         self.buf[..l].clone_from_slice(&s[..l]);
@@ -585,27 +599,34 @@ impl Space {
         let mut wz = self.btm.write_zipper();
         let mut st = SpaceTranscriber{ count: 0, wz: &mut wz, pdp: ParDataParser::new(&self.sm) };
         let mut p = mork_frontend::json_parser::Parser::new(unsafe { std::str::from_utf8_unchecked(r) });
-        p.parse(&mut st).unwrap();
+        p.parse(&mut st).map_err(|e| e.to_string())?;
         Ok(st.count)
     }
 
     pub fn json_to_paths<W : std::io::Write>(&mut self, r: &[u8], d: &mut W) -> Result<usize, String> {
         let mut sink = pathmap::paths_serialization::paths_serialization_sink(d);
-
         let mut wz = Vec::with_capacity(4096);
         let mut st = ASpaceTranscriber{ count: 0, wz: &mut wz, pdp: ParDataParser::new(&self.sm) };
-
         let mut p = mork_frontend::json_parser::Parser::new(unsafe { std::str::from_utf8_unchecked(r) });
         let mut coro = p.parse_stream(&mut st);
-        while let CoroutineState::Yielded(n) = Pin::new(&mut coro).resume(()) {
-            Pin::new(&mut sink).resume(Some(n));
-        }
-        match Pin::new(&mut sink).resume(None) {
-            CoroutineState::Yielded(_) => { panic!() }
-            CoroutineState::Complete(summary) => { println!("{:?}", summary) }
-        }
-        drop(coro);
-        Ok(st.count)
+        let parsed = loop {
+            match Pin::new(&mut coro).resume(()) {
+                CoroutineState::Yielded(path) => {
+                    if let CoroutineState::Complete(result) = Pin::new(&mut sink).resume(Some(path)) {
+                        result.map_err(|e| e.to_string())?;
+                        unreachable!("paths serializer only completes successfully after receiving None");
+                    }
+                }
+                CoroutineState::Complete(result) => break result,
+            }
+        };
+        // Finish the compressor even on parse errors, but never report partial input as success.
+        let stats = match Pin::new(&mut sink).resume(None) {
+            CoroutineState::Yielded(_) => unreachable!(),
+            CoroutineState::Complete(result) => result.map_err(|e| e.to_string())?,
+        };
+        parsed.map_err(|e| e.to_string())?;
+        Ok(stats.path_count)
     }
 
     pub fn jsonl_to_paths<W : std::io::Write>(&mut self, r: &[u8], d: &mut W) -> Result<(usize, usize), String> {
@@ -1145,7 +1166,7 @@ impl Space {
             ResourceRequest::ACT(name) => {
                 let act = mmaps.as_mut().unwrap().entry(OwnedSourceItem::from(name)).or_insert_with(|| {
                     trace!(target: "query_multi_i", "open new ACT {}", name);
-                    ArenaCompactTree::open_mmap(format!("{ACT_PATH}{name}.act")).unwrap()
+                    ArenaCompactTree::open_mmap(act_path(name)).unwrap()
                 });
                 trace!(target: "query_multi_i", "taking RZ of {}", name);
                 Resource::ACT(act.read_zipper())
@@ -1877,6 +1898,7 @@ impl Space {
                         buffer.clear();
                         let mut bs = mork_expr::VecSink(&mut buffer);
                         let (toi, _, true) = mork_expr::apply_e_clears_stacks_and_cycles_check!(0,oi,ni,*template,bindings,bs,astack,ass) else { continue 'writes; };
+                        oi = toi;
 
                         trace!(target: "transform", "U {i} out {:?}", Expr{ ptr: buffer.as_mut_ptr() });
                         sinks[i].sink(std::iter::once(wz), &buffer[..]);

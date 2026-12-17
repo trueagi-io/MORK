@@ -18,7 +18,8 @@ def parse_benchmark_output(text):
         'odd_even_sort',
         'process_calculus',
         'transitive_trans',
-        'transitive_detect'
+        'transitive_detect',
+        'move_-_+', 'move_-_+I', 'move_-I_+', 'move_-I_+I'
     ]
     
     results = {}
@@ -69,6 +70,11 @@ def parse_benchmark_output(text):
             if matches:
                 results[current_benchmark].append(int(matches[0]))
         
+        move = re.fullmatch(r'move (-I?) (\+I?) in (\d+) µs', line)
+        if move:
+            remove, add, micros = move.groups()
+            results[f'move_{remove}_{add}'].append(int(micros))
+
         # Check for finite_domain
         if '(10000 inputs) in' in line:
             matches = re.findall(time_pattern, line)

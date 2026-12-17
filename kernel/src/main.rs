@@ -1284,6 +1284,184 @@ fn sink_pure_ignored_guard_addressing() {
     assert_eq!(res, "(tag $a)\nignored");
 }
 
+fn sink_pure_compound_capture() {
+    let mut s = Space::new();
+
+    // #136: a compound capture pattern destructures the call's result, so the template
+    // sees the tuple's fields rather than the whole tuple. The second exec nests the
+    // pattern one level deeper.
+    const SPACE_EXPRS: &str = r#"
+(exec 0 (,) (O (pure (R $x $y) ($x $y) (tuple 1 2))))
+(exec 1 (,) (O (pure (S $a $b) (($a) ($b)) (tuple (tuple 3) (tuple 4)))))
+    "#;
+
+    s.add_all_sexpr(SPACE_EXPRS.as_bytes()).unwrap();
+
+    let mut t0 = Instant::now();
+    let steps = s.metta_calculus(1000000000000000);
+    println!("elapsed {} steps {} size {}", t0.elapsed().as_millis(), steps, s.btm.val_count());
+
+    let mut v = vec![];
+    s.dump_sexpr(expr!(s, "[3] R $ $"), expr!(s, "[3] R _1 _2"), &mut v);
+    s.dump_sexpr(expr!(s, "[3] S $ $"), expr!(s, "[3] S _1 _2"), &mut v);
+    let res = String::from_utf8_lossy_owned(v);
+
+    println!("result: {res}");
+    assert_eq!(res, "(R 1 2)\n(S 3 4)\n");
+}
+
+fn sink_pure_pattern_rejection() {
+    let mut s = Space::new();
+
+    // A result that does not unify with the pattern emits nothing: a ground element
+    // mismatch (3 vs 1), then a repeated variable against unequal fields. The third
+    // exec is the accepting control for the repeated-variable shape.
+    const SPACE_EXPRS: &str = r#"
+(exec 0 (,) (O (pure (R a $y) (3 $y) (tuple 1 2))))
+(exec 1 (,) (O (pure (R b $x) ($x $x) (tuple 1 2))))
+(exec 2 (,) (O (pure (R c $x) ($x $x) (tuple 7 7))))
+    "#;
+
+    s.add_all_sexpr(SPACE_EXPRS.as_bytes()).unwrap();
+
+    let mut t0 = Instant::now();
+    let steps = s.metta_calculus(1000000000000000);
+    println!("elapsed {} steps {} size {}", t0.elapsed().as_millis(), steps, s.btm.val_count());
+
+    let mut v = vec![];
+    s.dump_sexpr(expr!(s, "[3] R $ $"), expr!(s, "[3] R _1 _2"), &mut v);
+    let res = String::from_utf8_lossy_owned(v);
+
+    println!("result: {res}");
+    assert_eq!(res, "(R c 7)\n");
+}
+
+fn sink_pure_symbol_guard() {
+    let mut s = Space::new();
+
+    // A ground symbol pattern is a pure guard: only the body match whose call result
+    // equals the symbol emits. reverse_symbol(123) is 321; reverse_symbol(456) is not.
+    const SPACE_EXPRS: &str = r#"
+(A 123)
+(A 456)
+
+(exec 0 (, (A $i))
+        (O (pure (ok $i) 321 (reverse_symbol $i))))
+    "#;
+
+    s.add_all_sexpr(SPACE_EXPRS.as_bytes()).unwrap();
+
+    let mut t0 = Instant::now();
+    let steps = s.metta_calculus(1000000000000000);
+    println!("elapsed {} steps {} size {}", t0.elapsed().as_millis(), steps, s.btm.val_count());
+
+    let mut v = vec![];
+    s.dump_sexpr(expr!(s, "[2] ok $"), expr!(s, "[2] ok _1"), &mut v);
+    let res = String::from_utf8_lossy_owned(v);
+
+    println!("result: {res}");
+    assert_eq!(res, "(ok 123)\n");
+}
+
+fn sink_pure_compound_multiplicity() {
+    let mut s = Space::new();
+
+    // One capture per body match: the instantiated pattern carries the match's own
+    // ground value next to the capture variable, so each match destructures its own
+    // result and the ground position is checked per firing.
+    const SPACE_EXPRS: &str = r#"
+(N 1)
+(N 2)
+(N 3)
+
+(exec 0 (, (N $n))
+        (O (pure (P $n $a) ($a $n) (tuple 5 $n))))
+    "#;
+
+    s.add_all_sexpr(SPACE_EXPRS.as_bytes()).unwrap();
+
+    let mut t0 = Instant::now();
+    let steps = s.metta_calculus(1000000000000000);
+    println!("elapsed {} steps {} size {}", t0.elapsed().as_millis(), steps, s.btm.val_count());
+
+    let mut v = vec![];
+    s.dump_sexpr(expr!(s, "[3] P $ $"), expr!(s, "[3] P _1 _2"), &mut v);
+    let res = String::from_utf8_lossy_owned(v);
+
+    println!("result: {res}");
+    assert_eq!(res, "(P 1 5)\n(P 2 5)\n(P 3 5)\n");
+}
+
+fn sink_pure_capture_keeps_variables() {
+    // A call result shares variables with the template and the pattern, exactly as when
+    // the result is stored first and matched by a second exec.
+    for (pure, expected) in [
+        ("(R $r) (R2 $r) (tuple R2 (' ($a $a)))", "(R ($a $a))\n"),
+        ("(R $z $x) (a $x) (' (a (f $z)))", "(R $a (f $a))\n"),
+        ("(R $z $x) (a $x) (' (a ($z $w $w)))", "(R $a ($a $b $b))\n"),
+        ("(R $z) (a $z) (' (a (g $z)))", ""),
+        // a cycle through two bindings rejects whether or not the template reaches it
+        ("(R $x) ($x $y) (' ((f $y) (f $x)))", ""),
+        ("ok ($x $y) (' ((f $y) (f $x)))", ""),
+        // a bare capture of a variable the template only introduces later
+        ("(R $r $z) $r (' (f $z))", "(R (f $a) $a)\n"),
+    ] {
+        let mut s = Space::new();
+        s.add_all_sexpr(format!("(exec 0 (,) (O (pure {pure})))").as_bytes()).unwrap();
+        s.metta_calculus(1000000000000000);
+
+        let mut v = vec![];
+        s.dump_all_sexpr(&mut v).unwrap();
+        assert_eq!(String::from_utf8(v).unwrap(), expected, "(pure {pure})");
+    }
+}
+
+fn sink_pure_patterns_sharing_a_template() {
+    let mut s = Space::new();
+
+    // The body instantiates the pattern to `$a`, `$b` and `(1 $c)` under one template;
+    // every one of them has to emit.
+    const SPACE_EXPRS: &str = r#"
+(P $a $b $a)
+(P $a $b $b)
+(P $a $b (1 $c))
+(exec 0 (, (P $x $y $p)) (O (pure (ok $x $y) $p (tuple 1 2))))
+    "#;
+
+    s.add_all_sexpr(SPACE_EXPRS.as_bytes()).unwrap();
+    s.metta_calculus(1000000000000000);
+
+    let mut v = vec![];
+    s.dump_sexpr(expr!(s, "[3] ok $ $"), expr!(s, "[3] ok _1 _2"), &mut v);
+    let res = String::from_utf8(v).unwrap();
+    let mut lines: Vec<&str> = res.lines().collect();
+    lines.sort();
+    assert_eq!(lines, ["(ok $a $b)", "(ok $a (1 2))", "(ok (1 2) $a)"]);
+}
+
+fn sink_pure_rows_sharing_a_template_and_pattern() {
+    // Rows that only differ in their call are split once: each one still has to be evaluated
+    // against clean bindings, and a `$` pattern emits once whether it is written or matched.
+    for (pure, expected) in [
+        ("(R $r) $r (reverse_symbol $n)", "(R 21)\n(R 31)\n(R 41)\n"),
+        ("(R $r) ($r 13) (tuple x $n)", "(R x)\n"),
+        ("(R $a $b) ($a $b) (tuple $n (' ($q $n $q)))", "(R 12 ($a 12 $a))\n(R 13 ($a 13 $a))\n(R 14 ($a 14 $a))\n"),
+        ("(R x) $ (reverse_symbol $n)", "(R x)\n"),
+        ("(R x) $v (reverse_symbol $n)", "(R x)\n"),
+    ] {
+        let mut s = Space::new();
+        s.add_all_sexpr(format!("(N 12 $x) (N 13 $x) (N 14 $x) (exec 0 (, (N $n $v)) (O (pure {pure})))").as_bytes()).unwrap();
+        s.metta_calculus(1000000000000000);
+
+        let mut v = vec![];
+        s.dump_all_sexpr(&mut v).unwrap();
+        let res = String::from_utf8(v).unwrap();
+        let mut lines: Vec<&str> = res.lines().filter(|l| l.starts_with("(R")).collect();
+        lines.sort();
+        assert_eq!(lines, expected.lines().collect::<Vec<_>>(), "(pure {pure})");
+    }
+}
+
 fn sink_bass64url_ident() {
     let mut s = Space::new();
 
@@ -6554,6 +6732,13 @@ fn main() {
             sink_pure_multiple_quotes();
             sink_pure_explode_collapse_ident();
             sink_pure_ignored_guard_addressing();
+            sink_pure_compound_capture();
+            sink_pure_pattern_rejection();
+            sink_pure_symbol_guard();
+            sink_pure_compound_multiplicity();
+            sink_pure_capture_keeps_variables();
+            sink_pure_patterns_sharing_a_template();
+            sink_pure_rows_sharing_a_template_and_pattern();
             sink_bass64url_ident();
             sink_hex_ident();
             sink_hash_expr();

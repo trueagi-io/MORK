@@ -1091,116 +1091,95 @@ impl<Reduction : FloatReduction> Sink for FloatReductionSink<Reduction> {
 
 // (pure (result $x) $x (f32_from_string 0.2))
 #[cfg(feature = "grounding")]
-pub struct PureSink { e: Expr, unique: PathMap<()> , scope: EvalScope }
+pub struct PureSink { e: Expr, unique: PathMap<()>, scope: EvalScope, ignores_result: bool }
+impl PureSink {
+    /// Where the pattern starts in `(pure <template> <pattern> <call>)`.
+    fn pattern_at(e: Expr) -> usize { 6 + Expr { ptr: unsafe { e.ptr.add(6) } }.span().len() }
+}
 impl Sink for PureSink {
     fn new(e: Expr) -> Self {
         let mut scope = EvalScope::new();
         pure::register(&mut scope);
-        PureSink { e, unique: PathMap::new(), scope }
+        let ignores_result = unsafe { byte_item(*e.ptr.add(Self::pattern_at(e))) } == Tag::NewVar;
+        PureSink { e, unique: PathMap::new(), scope, ignores_result }
     }
     fn request(&self) ->  impl Iterator<Item=WriteResourceRequest> {
         let p = sink_template_prefix(self.e, 6);
         trace!(target: "sink", "pure requesting {}", serialize(p));
         std::iter::once(WriteResourceRequest::BTM(p))
     }
-    fn sink<'w, 'a, 'k, It : Iterator<Item=WriteResource<'w, 'a, 'k>>>(&mut self, mut it: It, path: &[u8]) where 'a : 'w, 'k : 'w {
-        let WriteResource::BTM(wz) = it.next().unwrap() else { unreachable!() };
-        let mpath = &path[6+wz.root_prefix_path().len()..];
-        let ctx = unsafe { Expr { ptr: mpath.as_ptr().cast_mut() } };
-        trace!(target: "sink", "pure at '{}' sinking raw '{}'", serialize(wz.root_prefix_path()), serialize(path));
-        trace!(target: "sink", "pure registering in ctx {:?}", serialize(mpath));
-        self.unique.insert(mpath, ());
-
+    fn sink<'w, 'a, 'k, It : Iterator<Item=WriteResource<'w, 'a, 'k>>>(&mut self, _it: It, path: &[u8]) where 'a : 'w, 'k : 'w {
+        trace!(target: "sink", "pure registering '{}'", serialize(path));
+        // Nothing can refer to the result of a `$` pattern, so its call need not be kept.
+        let kept = if self.ignores_result {
+            Self::pattern_at(Expr { ptr: path.as_ptr().cast_mut() }) + 1
+        } else { path.len() };
+        self.unique.insert(&path[..kept], ());
     }
     fn finalize<'w, 'a, 'k, It : Iterator<Item=WriteResource<'w, 'a, 'k>>>(&mut self, mut it: It) -> bool where 'a : 'w, 'k : 'w {
         let WriteResource::BTM(wz) = it.next().unwrap() else { unreachable!() };
         wz.reset();
+        let root = wz.root_prefix_path().len();
         trace!(target: "sink", "pure finalizing by reducing {} at '{}'", self.unique.val_count(), serialize(wz.origin_path()));
 
-        let mut _to_swap = PathMap::new(); std::mem::swap(&mut self.unique, &mut _to_swap);
-        let mut rooted_input = PathMap::new();
-        rooted_input.write_zipper_at_path(wz.root_prefix_path()).graft_map(_to_swap);
-
-        static v: &'static [u8] = &[item_byte(Tag::NewVar)];
-        let mut prz = OneFactor::new(rooted_input.into_read_zipper(&[]));
-        let prz_ptr = (&prz) as *const OneFactor<_>;
+        let unique = mem::take(&mut self.unique);
         let mut changed = false;
-        let mut buffer: Vec<u8> = Vec::with_capacity(1 << 32);
-        crate::space::Space::query_multi_raw(unsafe { prz_ptr.cast_mut().as_mut().unwrap() }, &[ExprEnv::new(0, Expr{ ptr: v.as_ptr().cast_mut() })], |refs_bindings, loc| {
+        let (mut head, mut buffer): (Vec<u8>, Vec<u8>) = (vec![], vec![]);
+        let (mut args, mut stack, mut assignments) = (vec![], vec![], vec![]);
+        let (mut pairs, mut trail, mut bindings) = (vec![], vec![], mork_expr::Bindings::new());
+        let mut rz = unique.read_zipper();
+        while rz.to_next_val() {
+            let row = Expr { ptr: rz.path().as_ptr().cast_mut() };
+            // Rows with the same template and pattern are adjacent, so one split serves them all.
+            let same_head = !args.is_empty() && rz.path().starts_with(&head);
+            if !same_head {
+                args.clear();
+                ExprEnv::new(0, row).args(&mut args);
+                head.clear();
+                head.extend_from_slice(&rz.path()[..args[3].offset as usize]);
+            }
+            for arg in &mut args { arg.base = row }
+            let [_pure, template, pattern, call] = args[..] else { unreachable!() };
 
-            for b in prz.child_mask().and(&ByteMask(crate::space::SIZES)).iter() {
-                let Tag::SymbolSize(size) = byte_item(b) else { unreachable!() };
-                prz.descend_to_byte(b);
-                debug_assert!(prz.path_exists());
-                if !prz.descend_first_k_path(size as _) { unreachable!() }
-                loop {
-                    let clen = prz.origin_path().len();
-
-                    let mut rz = prz.fork_read_zipper().expect("focus path exists");
-                    'vals: while rz.to_next_val() {
-                        let p = rz.origin_path();
-                        trace!(target: "sink", "path number {:?}", serialize(&p[clen..]));
-                        todo!();
-                    }
-
-                    if !prz.to_next_k_path(size as _) { break }
+            buffer.clear();
+            if let Tag::NewVar = unsafe { byte_item(*pattern.subsexpr().ptr) } {
+                // `$` accepts any result and nothing can refer to it, so the call is not evaluated
+                // and every row with this head emits the same template.
+                if same_head { continue }
+                buffer.extend_from_slice(unsafe { template.subsexpr().span().as_ref().unwrap() });
+            } else {
+                let mut res = match self.scope.eval(ExprSource::new(call.subsexpr().ptr)) {
+                    Ok(res) => { res }
+                    Err(er) => { trace!(target: "pure", "err {}", er); continue }
+                };
+                trace!(target: "sink", "pure result '{}'", serialize(&res[..]));
+                // The result is still numbered in the sink expression's namespace, from where the
+                // call starts (#135), so it shares variables with the template and the pattern.
+                let mut result = ExprEnv::with_intro(0, call.v, Expr { ptr: res.as_mut_ptr() });
+                if res.len() <= u16::MAX as usize && result.subsexpr().is_ground() {
+                    // SAFETY: `res` is exactly this ground expression.
+                    unsafe { result.stamp_ground(res.len() as u16) }
                 }
-                if !prz.ascend_byte() { unreachable!() }
+                pairs.clear();
+                pairs.push((pattern, result));
+                let accepted = mork_expr::unify_into(&mut bindings, &mut pairs, &mut trail).is_ok()
+                    // `unify` only rejects a variable bound to a term that directly contains it.
+                    // Longer cycles need several bindings and a result with variables.
+                    && (trail.len() < 2 || result.ground_stamp() != 0 || mork_expr::pattern_cycles_and_intros(
+                        call.v + call.subsexpr().newvars() as u8, &bindings, &mut stack, &mut assignments).is_some())
+                    && {
+                        let mut out = mork_expr::VecSink(&mut buffer);
+                        mork_expr::apply_e_clears_stacks_and_cycles_check!(0, 0, 0, template.subsexpr(), &bindings, out, stack, assignments).2
+                    };
+                for var in trail.drain(..) { bindings.remove(&var); }
+                self.scope.return_alloc(res);
+                if !accepted { continue }
             }
-
-            for b in prz.child_mask().and(&ByteMask(crate::space::ARITIES)).iter() {
-                todo!();
-            }
-
-            if prz.descend_to_existing_byte(item_byte(Tag::NewVar)) {
-                let ignored = &prz.path()[..prz.path().len()-1];
-                trace!(target: "sink", "ignored guard {}", serialize(ignored));
-                // `prz` is rooted at the top of the grafted input, so `ignored` is the
-                // absolute template path and has to be cut down to the write root the
-                // same way the var-ref arm below does. Writing it whole appended the
-                // template to the root rather than replacing it.
-                wz.move_to_path(&ignored[wz.root_prefix_path().len()..]);
-                wz.set_val(());
-                changed |= true;
-                prz.ascend_byte();
-            }
-            if let Some(first_byte) = prz.descend_first_byte() {
-                if let Tag::VarRef(k) = byte_item(first_byte) {
-                    let clen = prz.path().len();
-                    let mut rz = prz.fork_read_zipper().expect("focus path exists");
-                    'vals: while rz.to_next_val() {
-                        let p = rz.origin_path();
-                        trace!(target: "sink", "path {:?}", serialize(p));
-                        trace!(target: "sink", "path {:?}", serialize(&p[clen..]));
-
-                        let mut res = match self.scope.eval(ExprSource::new(&p[clen])) {
-                            Ok(res) => { res }
-                            Err(er) => { trace!(target: "pure", "err {}", er); continue 'vals }
-                        };
-
-                        trace!(target: "sink", "result {:?}", serialize(&res[..]));
-
-                        let varref = &prz.path()[..prz.path().len()-1];
-                        let ie = Expr { ptr: (&varref[0] as *const u8).cast_mut() };
-                        let mut oz = ExprZipper::new(Expr{ ptr: buffer.as_mut_ptr() });
-                        trace!(target: "sink", "ref guard '{}' var {:?} with '{}'", serialize(varref), k, serialize(&res[..]));
-                        // eval returns the result still numbered in the sink expression's
-                        // namespace, so it splices at that base (#135). The pattern is a bare
-                        // var-ref and introduces nothing, hence the template's own count.
-                        let base = ie.newvars() as u8;
-                        let os = ie.substitute_one_de_bruijn_at(k, base, Expr{ ptr: res.as_mut_ptr() }, &mut oz);
-                        unsafe { buffer.set_len(oz.loc) }
-                        trace!(target: "sink", "ref guard subs '{:?}'", serialize(&buffer[..oz.loc]));
-                        wz.move_to_path(&buffer[wz.root_prefix_path().len()..oz.loc]);
-                        wz.set_val(());
-                        changed |= true;
-                        self.scope.return_alloc(res);
-                    }
-                }
-                prz.ascend_byte();
-            }
-            true
-        });
+            trace!(target: "sink", "pure emitting '{}'", serialize(&buffer[..]));
+            wz.move_to_path(&buffer[root..]);
+            wz.set_val(());
+            changed = true;
+        }
         changed
     }
 }

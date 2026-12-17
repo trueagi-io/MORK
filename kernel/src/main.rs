@@ -1400,6 +1400,9 @@ fn sink_pure_capture_keeps_variables() {
         ("(R $z $x) (a $x) (' (a (f $z)))", "(R $a (f $a))\n"),
         ("(R $z $x) (a $x) (' (a ($z $w $w)))", "(R $a ($a $b $b))\n"),
         ("(R $z) (a $z) (' (a (g $z)))", ""),
+        // a cycle through two bindings rejects whether or not the template reaches it
+        ("(R $x) ($x $y) (' ((f $y) (f $x)))", ""),
+        ("ok ($x $y) (' ((f $y) (f $x)))", ""),
         // a bare capture of a variable the template only introduces later
         ("(R $r $z) $r (' (f $z))", "(R (f $a) $a)\n"),
     ] {

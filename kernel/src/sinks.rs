@@ -1162,10 +1162,15 @@ impl Sink for PureSink {
                 }
                 pairs.clear();
                 pairs.push((pattern, result));
-                let accepted = mork_expr::unify_into(&mut bindings, &mut pairs, &mut trail).is_ok() && {
-                    let mut out = mork_expr::VecSink(&mut buffer);
-                    mork_expr::apply_e_clears_stacks_and_cycles_check!(0, 0, 0, template.subsexpr(), &bindings, out, stack, assignments).2
-                };
+                let accepted = mork_expr::unify_into(&mut bindings, &mut pairs, &mut trail).is_ok()
+                    // `unify` only rejects a variable bound to a term that directly contains it.
+                    // Longer cycles need several bindings and a result with variables.
+                    && (trail.len() < 2 || result.ground_stamp() != 0 || mork_expr::pattern_cycles_and_intros(
+                        call.v + call.subsexpr().newvars() as u8, &bindings, &mut stack, &mut assignments).is_some())
+                    && {
+                        let mut out = mork_expr::VecSink(&mut buffer);
+                        mork_expr::apply_e_clears_stacks_and_cycles_check!(0, 0, 0, template.subsexpr(), &bindings, out, stack, assignments).2
+                    };
                 for var in trail.drain(..) { bindings.remove(&var); }
                 self.scope.return_alloc(res);
                 if !accepted { continue }

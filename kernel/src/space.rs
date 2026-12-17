@@ -280,9 +280,9 @@ impl <'a> Parser for ParDataParser<'a> {
         #[cfg(not(feature="interning"))]
         {
         let mut l = s.len();
+        debug_assert!(l <= 63, "symbols longer than 63 bytes are not supported");
         if l > 63 {
             self.truncated += 1;
-            // panic!("len greater than 63 bytes {}", std::str::from_utf8(s).unwrap_or(format!("{:?}", s).as_str()))
             l = 63
         }
         self.buf[..l].clone_from_slice(&s[..l]);

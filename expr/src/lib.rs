@@ -998,7 +998,17 @@ impl Expr {
 
     /// Returns `true` if an [`Expr`] has no vars or refs
     pub fn is_ground(self)->bool {
-        self.variables() == 0
+        let (mut ptr, mut pending) = (self.ptr, 1usize);
+        while pending > 0 {
+            let size = match unsafe { byte_item(*ptr) } {
+                Tag::NewVar | Tag::VarRef(_) => { return false }
+                Tag::SymbolSize(s) => { s as usize }
+                Tag::Arity(a) => { pending += a as usize; 0 }
+            };
+            pending -= 1;
+            ptr = unsafe { ptr.add(1 + size) };
+        }
+        true
     }
 }
 

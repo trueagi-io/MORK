@@ -1436,6 +1436,29 @@ fn sink_pure_patterns_sharing_a_template() {
     assert_eq!(lines, ["(ok $a $b)", "(ok $a (1 2))", "(ok (1 2) $a)"]);
 }
 
+fn sink_pure_rows_sharing_a_template_and_pattern() {
+    // Rows that only differ in their call are split once: each one still has to be evaluated
+    // against clean bindings, and a `$` pattern emits once whether it is written or matched.
+    for (pure, expected) in [
+        ("(R $r) $r (reverse_symbol $n)", "(R 21)\n(R 31)\n(R 41)\n"),
+        ("(R $r) ($r 13) (tuple x $n)", "(R x)\n"),
+        ("(R $a $b) ($a $b) (tuple $n (' ($q $n $q)))", "(R 12 ($a 12 $a))\n(R 13 ($a 13 $a))\n(R 14 ($a 14 $a))\n"),
+        ("(R x) $ (reverse_symbol $n)", "(R x)\n"),
+        ("(R x) $v (reverse_symbol $n)", "(R x)\n"),
+    ] {
+        let mut s = Space::new();
+        s.add_all_sexpr(format!("(N 12 $x) (N 13 $x) (N 14 $x) (exec 0 (, (N $n $v)) (O (pure {pure})))").as_bytes()).unwrap();
+        s.metta_calculus(1000000000000000);
+
+        let mut v = vec![];
+        s.dump_all_sexpr(&mut v).unwrap();
+        let res = String::from_utf8(v).unwrap();
+        let mut lines: Vec<&str> = res.lines().filter(|l| l.starts_with("(R")).collect();
+        lines.sort();
+        assert_eq!(lines, expected.lines().collect::<Vec<_>>(), "(pure {pure})");
+    }
+}
+
 fn sink_bass64url_ident() {
     let mut s = Space::new();
 
@@ -6712,6 +6735,7 @@ fn main() {
             sink_pure_compound_multiplicity();
             sink_pure_capture_keeps_variables();
             sink_pure_patterns_sharing_a_template();
+            sink_pure_rows_sharing_a_template_and_pattern();
             sink_bass64url_ident();
             sink_hex_ident();
             sink_hash_expr();

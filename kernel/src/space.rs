@@ -221,8 +221,10 @@ fn coreferential_transition<Z : ZipperProduct, F: FnMut(&mut Z, u64) -> ()>(
                         static nv: u8 = item_byte(Tag::NewVar);
                         ExprEnv::new(255, Expr{ ptr: ((&nv) as *const u8).cast_mut() })
                     };
+                    // Data variables at this position are taken by the arm that handles `addition`. Trying
+                    // them here, with `addition` still on the stack, would shift the rest of the query by
+                    // one: the next factor would be matched as a whole against every atom.
                     stack.push(addition);
-                    vs!(e, false);
                     coreferential_transition(loc, stack, references, var_facts, f);
                     stack.pop();
                 }

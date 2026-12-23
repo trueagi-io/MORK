@@ -430,6 +430,28 @@ fn lookup() {
     assert!(res.contains("MATCHED\n"));
 }
 
+/// `$b` is bound by `(q $b)` and then meets the variable of `(id $x $x)`. The factor after it must
+/// still be looked up by its own prefix, so atoms it cannot match must not add any work.
+fn bound_variable_meets_data_variable() {
+    let run = |noise: usize| {
+        let mut s = Space::new();
+        let mut src = String::from("(q 0) (q 1) (id $x $x) (last 0 zero) (last 1 one)\n");
+        for i in 0..noise { src.push_str(&format!("(noise {i} {i})\n")) }
+        src.push_str("(exec 0 (, (q $a) (id $a $b) (last $b $c)) (, (found $a $c)))");
+        s.add_all_sexpr(src.as_bytes()).unwrap();
+        let before = unsafe { transitions };
+        s.metta_calculus(1);
+        let used = unsafe { transitions } - before;
+        let mut v = vec![];
+        s.dump_all_sexpr(&mut v).unwrap();
+        let res = String::from_utf8_lossy_owned(v);
+        assert!(res.contains("(found 0 zero)\n") && res.contains("(found 1 one)\n"));
+        assert_eq!(res.matches("(found ").count(), 2);
+        used
+    };
+    assert_eq!(run(0), run(1000));
+}
+
 fn positive() {
     let mut s = Space::new();
 
@@ -6661,6 +6683,7 @@ fn main() {
             // variables_in_priority();
             // variable_priority();
             lookup();
+            bound_variable_meets_data_variable();
             positive();
             negative();
             bipolar();

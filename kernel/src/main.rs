@@ -5087,6 +5087,46 @@ fn bench_transitive_no_unify(nnodes: usize, nedges: usize) {
 }
 
 
+fn bench_pattern_dump(natoms: usize, nheads: usize) {
+    use rand::{rngs::StdRng, SeedableRng, Rng};
+    let mut rng = StdRng::from_seed([0; 32]);
+    let mut s = Space::new();
+
+    let mut facts = String::new();
+    for k in 0..natoms {
+        let (h, i, j) = (rng.random_range(0..nheads), rng.random_range(0..20_000), rng.random_range(0..20_000));
+        facts.push_str(format!("(fact (head{h} item{i} item{j}) {k})\n").as_str());
+    }
+    for k in 0..100 { facts.push_str(format!("(fact (head{k} item{k} item{k}) same)\n").as_str()); }
+    s.add_all_sexpr(facts.as_bytes()).unwrap();
+    println!("constructed {} atoms {} heads", s.btm.val_count(), nheads);
+
+    // The second round has one stored variable, below the last head in the order of the trie.
+    for facts in ["", "(fact (the_last_head item7 $x) variable)"] {
+        s.add_all_sexpr(facts.as_bytes()).unwrap();
+        println!("with {facts:?}");
+        for (name, pattern, template) in [
+            ("all", expr!(s, "$"), expr!(s, "_1")),
+            ("rebuild", expr!(s, "[3] fact [3] $ $ $ $"), expr!(s, "[2] _4 [3] _1 _2 _3")),
+            ("one head", expr!(s, "[3] fact [3] head7 $ $ $"), expr!(s, "[2] _1 _2")),
+            ("last argument", expr!(s, "[3] fact [3] $ $ item7 $"), expr!(s, "[2] _1 _2")),
+            ("repeated", expr!(s, "[3] fact [3] $ $ _2 $"), expr!(s, "[2] _1 _2")),
+            ("one atom", expr!(s, "[3] fact [3] head7 item7 item7 $"), expr!(s, "_1")),
+        ] {
+            let (mut v, mut rows) = (vec![], 0);
+            let mut times: Vec<_> = (0..7).map(|_| {
+                v.clear();
+                let t0 = Instant::now();
+                rows = s.dump_sexpr(pattern, template, &mut v);
+                t0.elapsed().as_micros()
+            }).collect();
+            times.sort();
+            println!("{name}: {rows} rows, median {} µs", times[3]);
+        }
+    }
+}
+
+
 fn bench_clique_no_unify(nnodes: usize, nedges: usize, max_clique: usize) {
     fn binom_as_f64(n: u64, k: u64) -> f64 {
         if k > n { return 0.0; }
@@ -6658,6 +6698,7 @@ fn main() {
                 match b {
                     "counter_machine" => { bench_cm0(50); }
                     "transitive" => { bench_transitive_no_unify(50000, 1000000); }
+                    "pattern_dump" => { bench_pattern_dump(400_000, 5_000); }
                     "clique" => { bench_clique_no_unify(200, 3600, 5); }
                     "finite_domain" => { bench_finite_domain(10_000); }
                     "process_calculus" => { process_calculus_bench(1000, 200, 200); }

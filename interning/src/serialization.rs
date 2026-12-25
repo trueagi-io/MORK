@@ -170,7 +170,7 @@ impl SharedMapping {
           max_symbol = max_symbol.max(u64::from_be_bytes(sym));
       
 
-          to_symbol[bounded_pearson_hash::<{crate::PEARSON_BOUND}>(&to_parse[0..length]) as usize % MAX_WRITER_THREADS].insert(&to_parse_2[0..length], sym);         
+          to_symbol[bounded_pearson_hash::<{crate::PEARSON_BOUND}>(&to_parse_2[0..length]) as usize % MAX_WRITER_THREADS].insert(&to_parse_2[0..length], sym);         
           to_bytes[index].insert(&sym, ThinBytes(to_parse_0.as_ptr()));
         
           let Some((_, [to_parse_3 @ .. ])) = to_parse_2.split_at_checked(length) else { return Err(std::io::Error::other(concat!("Malformed data, unexpected end', file : ", file!(), ", line : ", line!() ))); };

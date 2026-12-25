@@ -113,7 +113,7 @@ impl SharedMapping {
 
   /// Aquire the bytes associated with a [`Symbol`]
   pub fn get_bytes(&self, sym: Symbol)-> Option<&[u8]> {
-    if sym[SYMBOL_THREAD_PERMIT_BYTE_POS] > i8::MIN as u8 {
+    if sym[SYMBOL_THREAD_PERMIT_BYTE_POS] >= i8::MIN as u8 {
       return None;
     }
     let bucket = sym[SYMBOL_THREAD_PERMIT_BYTE_POS];

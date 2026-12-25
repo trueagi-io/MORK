@@ -261,26 +261,39 @@ unsafe extern "C" {
     fn setjmp(env: &mut [u64; 64]) -> i32;
 }
 
-pub struct ParDataParser<'a> { count: u64,
+/// First byte of a symbol that is interned: 8 bytes of id in the symbol table follow. It never occurs in UTF-8.
+#[cfg(feature="interning")]
+const INTERNED: u8 = 0xFF;
+
+/// The bytes a stored symbol was parsed from. They are the symbol itself unless it is interned.
+/// Bytes that only look interned (computed by a sink, or interned in another table) are returned as they are.
+pub fn symbol_bytes<'a>(sm: &'a SharedMappingHandle, s: &'a [u8]) -> &'a [u8] {
     #[cfg(feature="interning")]
-    buf: [u8; 8],
-    #[cfg(not(feature="interning"))]
+    if let Some(id) = interned_id(s) { return sm.get_bytes(id).unwrap_or(s) }
+    s
+}
+
+#[cfg(feature="interning")]
+fn interned_id(s: &[u8]) -> Option<[u8; 8]> {
+    if s.len() == 9 && s[0] == INTERNED { s[1..].try_into().ok() } else { None }
+}
+
+pub struct ParDataParser<'a> { count: u64,
     buf: [u8; 64],
-    #[cfg(not(feature="interning"))]
     truncated: u64,
     write_permit: WritePermit<'a> }
 
 impl <'a> Parser for ParDataParser<'a> {
     fn tokenizer<'r>(&mut self, s: &[u8]) -> &'r [u8] {
         self.count += 1;
+        // Only what does not fit in a symbol is interned, so that the interpreter, the sources and the sinks can read
+        // the rest; and what would be taken for an interned symbol, so that it is read back as it was.
         #[cfg(feature="interning")]
-        {
-        // FIXME hack until either the parser is rewritten or we can take a pointer of the symbol
-        self.buf = (self.write_permit.get_sym_or_insert(s) );
-        return unsafe { std::mem::transmute(&self.buf[..]) };
+        if s.len() > 63 || interned_id(s).is_some() {
+            self.buf[0] = INTERNED;
+            self.buf[1..9].copy_from_slice(&self.write_permit.get_sym_or_insert(s));
+            return unsafe { std::mem::transmute(&self.buf[..9]) };
         }
-        #[cfg(not(feature="interning"))]
-        {
         let mut l = s.len();
         debug_assert!(l <= 63, "symbols longer than 63 bytes are not supported");
         if l > 63 {
@@ -289,7 +302,6 @@ impl <'a> Parser for ParDataParser<'a> {
         }
         self.buf[..l].clone_from_slice(&s[..l]);
         return unsafe { std::mem::transmute(&self.buf[..l]) };
-        }
     }
 }
 
@@ -297,11 +309,7 @@ impl <'a> ParDataParser<'a> {
     pub fn new(handle: &'a SharedMappingHandle) -> Self {
         Self {
             count: 3,
-            #[cfg(feature="interning")]
-            buf: (3u64).to_be_bytes(),
-            #[cfg(not(feature="interning"))]
             buf: [0; 64],
-            #[cfg(not(feature="interning"))]
             truncated: 0u64,
             write_permit: handle.try_aquire_permission().unwrap()
         }
@@ -472,15 +480,9 @@ macro_rules! sexpr {
     ($space:ident, $e:expr) => {{
         let mut v = vec![];
         let e: mork_expr::Expr = $e;
+        let table = $space.sym_table();
         e.serialize(&mut v, |s| {
-            #[cfg(feature="interning")]
-            {
-            let symbol = i64::from_be_bytes(s.try_into().unwrap()).to_be_bytes();
-            let mstr = $space.sym_table().get_bytes(symbol).map(unsafe { |x| std::str::from_utf8_unchecked(x) });
-            // println!("symbol {symbol:?}, bytes {mstr:?}");
-            unsafe { std::mem::transmute(mstr.expect(format!("failed to look up {:?}", symbol).as_str())) }
-            }
-            #[cfg(not(feature="interning"))]
+            let s = $crate::space::symbol_bytes(&table, s);
             unsafe { std::mem::transmute(std::str::from_utf8(s).unwrap_or(format!("{:?}", s).as_str())) }
         });
         String::from_utf8(v).unwrap_or_else(|_| unsafe { e.span().as_ref()}.map(mork_expr::serialize).unwrap_or("<null>".to_string()))
@@ -723,7 +725,7 @@ impl Space {
             let p: String = row.get("type(p)").unwrap();
             let o: i64 = row.get("id(o)").unwrap();
             // std::hint::black_box((s, p, o));
-            let mut buf = [0u8; 64];
+            let mut buf = [0u8; 128];
             let e = Expr{ ptr: buf.as_mut_ptr() };
             let mut ez = ExprZipper::new(e);
             ez.write_arity(4);
@@ -981,15 +983,7 @@ impl Space {
         while rz.to_next_val() {
             // println!("{}", serialize(rz.path()));
             Expr{ ptr: rz.path().as_ptr().cast_mut() }.serialize2(w, |s| {
-                #[cfg(feature="interning")]
-                {
-                    let symbol = i64::from_be_bytes(s.try_into().unwrap()).to_be_bytes();
-                    let mstr = self.sm.get_bytes(symbol).map(unsafe { |x| std::str::from_utf8_unchecked(x) });
-                    // println!("symbol {symbol:?}, bytes {mstr:?}");
-                    unsafe { std::mem::transmute(mstr.expect(format!("failed to look up {:?}", symbol).as_str())) }
-                }
-                #[cfg(not(feature="interning"))]
-                unsafe { std::mem::transmute(std::str::from_utf8_unchecked(s)) }
+                unsafe { std::mem::transmute(std::str::from_utf8_unchecked(symbol_bytes(&self.sm, s))) }
             }, |i, intro| { Expr::VARNAMES[i as usize] });
             // w.write(serialize(rz.path()).as_bytes());
             w.write(&[b'\n']).map_err(|x| x.to_string())?;
@@ -1049,15 +1043,7 @@ impl Space {
 
             // &buffer[constant_template_prefix.len()..oz.loc]
             Expr{ ptr: buffer.as_ptr().cast_mut() }.serialize2(w, |s| {
-                #[cfg(feature="interning")]
-                {
-                    let symbol = i64::from_be_bytes(s.try_into().unwrap()).to_be_bytes();
-                    let mstr = self.sm.get_bytes(symbol).map(unsafe { |x| std::str::from_utf8_unchecked(x) });
-                    // println!("symbol {symbol:?}, bytes {mstr:?}");
-                    unsafe { std::mem::transmute(mstr.expect(format!("failed to look up {:?}", symbol).as_str())) }
-                }
-                #[cfg(not(feature="interning"))]
-                unsafe { std::mem::transmute(std::str::from_utf8_unchecked(s)) }
+                unsafe { std::mem::transmute(std::str::from_utf8_unchecked(symbol_bytes(&self.sm, s))) }
             }, |i, intro| { Expr::VARNAMES[i as usize] });
             let mut buffer_slice = &mut buffer[..];
             w.write(&[b'\n']).map_err(|x| x.to_string()).unwrap();

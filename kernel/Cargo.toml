@@ -31,7 +31,7 @@ subprocess = { version = "0.2.13" }
 [features]
 default = ["grounding", "specialize_io"]
 neo4j = ["dep:neo4rs", "dep:tokio"]
-interning = []
+interning = [] # support symbols longer than 63 bytes, by a symbol table
 wasm = ["dep:wasmtime"]
 z3 = []
 leapfrog = [] # experimental: route flat conjunctive exec bodies to the WCO leapfrog join

@@ -980,25 +980,21 @@ impl Space {
         let mut i = 0usize;
         while rz.to_next_val() {
             // println!("{}", serialize(rz.path()));
-            Expr{ ptr: rz.path().as_ptr().cast_mut() }.serialize2(w, |s| {
-                #[cfg(feature="interning")]
-                {
-                    let symbol = i64::from_be_bytes(s.try_into().unwrap()).to_be_bytes();
-                    let mstr = self.sm.get_bytes(symbol).map(unsafe { |x| std::str::from_utf8_unchecked(x) });
-                    // println!("symbol {symbol:?}, bytes {mstr:?}");
-                    unsafe { std::mem::transmute(mstr.expect(format!("failed to look up {:?}", symbol).as_str())) }
-                }
-                #[cfg(not(feature="interning"))]
-                unsafe { std::mem::transmute(std::str::from_utf8_unchecked(s)) }
-            }, |i, intro| { Expr::VARNAMES[i as usize] });
-            // w.write(serialize(rz.path()).as_bytes());
-            w.write(&[b'\n']).map_err(|x| x.to_string())?;
+            self.write_row(rz.path(), w)?;
             i += 1;
         }
         Ok(i)
     }
 
     pub fn dump_sexpr<W : Write>(&self, pattern: Expr, template: Expr, w: &mut W) -> usize {
+        match crate::pattern_walk::walk(&self.btm, pattern, template, |row| self.write_row(row, w).unwrap()) {
+            Ok(rows) => { rows }
+            Err(written) => { self.dump_sexpr_general(pattern, template, w, written) }
+        }
+    }
+
+    /// [`Space::dump_sexpr`] for any pattern, facts and template, leaving out the first `skip` matches.
+    pub(crate) fn dump_sexpr_general<W : Write>(&self, pattern: Expr, template: Expr, w: &mut W, mut skip: usize) -> usize {
         let constant_template_prefix = unsafe { template.prefix().unwrap_or_else(|_| template.span()).as_ref().unwrap() };
 
         let mut buffer = Vec::with_capacity(1 << 32);
@@ -1017,6 +1013,7 @@ impl Space {
         #[cfg(debug_assertions)]
         let pat_vars_expr = pattern_variables_expr(pattern, &mut pat_vars_buf).unwrap_or(pattern);
         Self::query_multi(&self.btm, Expr{ ptr: pat.leak().as_mut_ptr() }, |refs_bindings, loc| 'query : {
+            if skip > 0 { skip -= 1; break 'query true }
             let mut oz = ExprZipper::new(Expr { ptr: buffer.as_mut_ptr() });
 
             match refs_bindings {
@@ -1048,22 +1045,26 @@ impl Space {
             }
 
             // &buffer[constant_template_prefix.len()..oz.loc]
-            Expr{ ptr: buffer.as_ptr().cast_mut() }.serialize2(w, |s| {
-                #[cfg(feature="interning")]
-                {
-                    let symbol = i64::from_be_bytes(s.try_into().unwrap()).to_be_bytes();
-                    let mstr = self.sm.get_bytes(symbol).map(unsafe { |x| std::str::from_utf8_unchecked(x) });
-                    // println!("symbol {symbol:?}, bytes {mstr:?}");
-                    unsafe { std::mem::transmute(mstr.expect(format!("failed to look up {:?}", symbol).as_str())) }
-                }
-                #[cfg(not(feature="interning"))]
-                unsafe { std::mem::transmute(std::str::from_utf8_unchecked(s)) }
-            }, |i, intro| { Expr::VARNAMES[i as usize] });
-            let mut buffer_slice = &mut buffer[..];
-            w.write(&[b'\n']).map_err(|x| x.to_string()).unwrap();
+            self.write_row(&buffer, w).unwrap();
 
             true
         })
+    }
+
+    fn write_row<W : Write>(&self, row: &[u8], w: &mut W) -> Result<(), String> {
+        Expr{ ptr: row.as_ptr().cast_mut() }.serialize2(w, |s| {
+            #[cfg(feature="interning")]
+            {
+                let symbol = i64::from_be_bytes(s.try_into().unwrap()).to_be_bytes();
+                let mstr = self.sm.get_bytes(symbol).map(unsafe { |x| std::str::from_utf8_unchecked(x) });
+                // println!("symbol {symbol:?}, bytes {mstr:?}");
+                unsafe { std::mem::transmute(mstr.expect(format!("failed to look up {:?}", symbol).as_str())) }
+            }
+            #[cfg(not(feature="interning"))]
+            unsafe { std::mem::transmute(std::str::from_utf8_unchecked(s)) }
+        }, |i, intro| { Expr::VARNAMES[i as usize] });
+        w.write(&[b'\n']).map_err(|x| x.to_string())?;
+        Ok(())
     }
 
     pub fn backup_symbols<out_dir_path : AsRef<std::path::Path>>(&self, path: out_dir_path) -> Result<(), std::io::Error>  {

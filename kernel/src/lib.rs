@@ -9,6 +9,7 @@ pub mod space;
 /// also what routes conjunctive bodies to it; without the feature the engine is unchanged.
 #[cfg(feature = "leapfrog")]
 pub mod leapfrog;
+mod pattern_walk;
 mod sources;
 mod sinks;
 mod pure;

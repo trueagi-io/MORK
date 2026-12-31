@@ -2498,6 +2498,87 @@ fn source_cmp_rel() {
 "));
 }
 
+/// The ordering comparators relate expressions by the order of their paths, which sorts symbols by
+/// length first and then by their bytes: `a < c < bb`
+fn source_cmp_order() {
+    let cases = [
+        ("<",  "(a c)\n(a bb)\n(c bb)"),
+        ("<=", "(a a)\n(a c)\n(a bb)\n(c c)\n(c bb)\n(bb bb)"),
+        (">",  "(c a)\n(bb a)\n(bb c)"),
+        (">=", "(a a)\n(c a)\n(c c)\n(bb a)\n(bb c)\n(bb bb)"),
+    ];
+    for (cmp, expected) in cases {
+        let mut s = Space::new();
+        let space = format!("(VAL a) (VAL bb) (VAL c) (OTHER b)\n(exec 0 (I ({cmp} (VAL $x) (VAL $y))) (, (OUT ($x $y))))");
+        s.add_all_sexpr(space.as_bytes()).unwrap();
+        s.metta_calculus(1000000000000000);
+
+        let mut v = vec![];
+        s.dump_sexpr(expr!(s, "[2] OUT $"), expr!(s, "_1"), &mut v);
+        let res = String::from_utf8_lossy_owned(v);
+
+        println!("{cmp} result: {res}");
+        assert_eq!(set_from_newlines(&res), set_from_newlines(expected), "comparator {cmp}");
+    }
+}
+
+/// An ordering comparator next to other sources: after them, to keep the edges that ascend, and
+/// before them, to look only for edges that descend
+fn source_cmp_order_join() {
+    let mut s = Space::new();
+
+    const SPACE_EXPRS: &str = r#"
+(node a) (node b) (node c) (node d)
+(edge a b) (edge b a) (edge b c) (edge c b) (edge a c) (edge c a)
+(exec 0 (I (BTM (edge $x $y)) (< (node $x) (node $y))) (, (up $x $y)))
+(exec 0 (I (> (node $x) (node $y)) (BTM (edge $x $y))) (, (down $x $y)))
+    "#;
+
+    s.add_all_sexpr(SPACE_EXPRS.as_bytes()).unwrap();
+    s.metta_calculus(1000000000000000);
+
+    let mut v = vec![];
+    s.dump_sexpr(expr!(s, "[3] up $ $"), expr!(s, "[3] up _1 _2"), &mut v);
+    s.dump_sexpr(expr!(s, "[3] down $ $"), expr!(s, "[3] down _1 _2"), &mut v);
+    let res = String::from_utf8_lossy_owned(v);
+
+    println!("result: {res}");
+    assert_eq!(set_from_newlines(&res), set_from_newlines("(up a b)\n(up a c)\n(up b c)\n(down b a)\n(down c a)\n(down c b)"));
+}
+
+/// [roman_disjoin_final] without the `lt` facts: the sets are paired up by their order in the space
+fn source_cmp_order_disjoin() {
+    let mut s = Space::new();
+
+    const SPACE_EXPRS: &str = r#"
+(set 1 a) (set 1 b) (set 1 c)
+(set 2 d) (set 2 e) (set 2 f)
+(set 3 a) (set 3 b)
+
+(exec 0 (, (set $a $ea))
+        (, (elementOf $ea $a)))
+
+(exec 0 (, (set $a $ea))
+        (, (sets $a)))
+
+(exec 1 (I (< (sets $a) (sets $b)))
+        (, (disjoint $a $b)))
+
+(exec 2 (, (elementOf $ea $a) (elementOf $ea $b) )
+        (O (- (disjoint $a $b))))
+    "#;
+
+    s.add_all_sexpr(SPACE_EXPRS.as_bytes()).unwrap();
+    s.metta_calculus(1000000000000000);
+
+    let mut v = vec![];
+    s.dump_sexpr(expr!(s, "[3] disjoint $ $"), expr!(s, "[3] disjoint _1 _2"), &mut v);
+    let res = String::from_utf8_lossy_owned(v);
+
+    println!("result: {res}");
+    assert_eq!(res, "(disjoint 1 2)\n(disjoint 2 3)\n");
+}
+
 fn source_map_reverse() {
     let mut s = Space::new();
 
@@ -2830,6 +2911,41 @@ fn sink_odd_even_sort() {
 
     let mut v = vec![];
     // s.dump_all_sexpr(&mut v).unwrap();
+    s.dump_sexpr(expr!(s, "[3] A $ $"), expr!(s, "_2"), &mut v);
+    let res = String::from_utf8_lossy_owned(v);
+
+    println!("result:\n{res}");
+    assert_eq!(res, "A\nB\nC\nD\nE\n");
+}
+
+/// [sink_odd_even_sort] without the `lt` facts: the elements are compared by their order in the space
+fn sink_odd_even_sort_cmp_source() {
+    let mut s = Space::new();
+    const SPACE_EXPRS: &str = r#"
+(elem A) (elem B) (elem C) (elem D) (elem E)
+(succ 0 1) (succ 1 2) (succ 2 3) (succ 3 4) (succ 4 5)
+(parity 0 even) (parity 1 odd) (parity 2 even) (parity 3 odd) (parity 4 even)
+
+(A 0 B)
+(A 1 A)
+(A 2 E)
+(A 3 C)
+(A 4 D)
+
+((phase $p)  (I (BTM (parity $i $p)) (BTM (succ $i $si)) (BTM (A $i $e)) (BTM (A $si $se)) (< (elem $se) (elem $e)))
+             (O (- (A $i $e)) (- (A $si $se)) (+ (A $i $se)) (+ (A $si $e))))
+(phase 0 odd) (phase 1 even)
+(exec repeat (, (A $k $_) (phase $kp $phase) ((phase $phase) $p0 $t0))
+             (, (exec ($k $kp) $p0 $t0)))
+    "#;
+
+    s.add_all_sexpr(SPACE_EXPRS.as_bytes()).unwrap();
+
+    let t0 = Instant::now();
+    let steps = s.metta_calculus(1000000000000000);
+    println!("elapsed {} steps {} size {}", t0.elapsed().as_millis(), steps, s.btm.val_count());
+
+    let mut v = vec![];
     s.dump_sexpr(expr!(s, "[3] A $ $"), expr!(s, "_2"), &mut v);
     let res = String::from_utf8_lossy_owned(v);
 
@@ -3818,15 +3934,31 @@ fn bench_trie_move() {
     }
 }
 
-fn bench_sink_odd_even_sort(elements: usize) {
+/// How [bench_sink_odd_even_sort] compares two elements
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OddEvenOrder {
+    /// A pattern that looks up one of the `lt` facts, of which there is one for every pair
+    LtFacts,
+    /// The same facts, read as a source
+    LtFactsSource,
+    /// The order of the elements in the space, through the `<` source
+    CmpSource,
+}
+
+fn bench_sink_odd_even_sort(elements: usize, order: OddEvenOrder) {
     let mut s = Space::new();
-    const SPACE_EXPRS: &str = r#"
-((phase $p)  (, (parity $i $p) (succ $i $si) (A $i $e) (A $si $se) (lt $se $e))
+    let body = match order {
+        OddEvenOrder::LtFacts => "(, (parity $i $p) (succ $i $si) (A $i $e) (A $si $se) (lt $se $e))",
+        OddEvenOrder::LtFactsSource => "(I (BTM (parity $i $p)) (BTM (succ $i $si)) (BTM (A $i $e)) (BTM (A $si $se)) (BTM (lt $se $e)))",
+        OddEvenOrder::CmpSource => "(I (BTM (parity $i $p)) (BTM (succ $i $si)) (BTM (A $i $e)) (BTM (A $si $se)) (< (elem $se) (elem $e)))",
+    };
+    let space_exprs = format!(r#"
+((phase $p)  {body}
              (O (- (A $i $e)) (- (A $si $se)) (+ (A $i $se)) (+ (A $si $e))))
 (phase 0 odd) (phase 1 even)
 (exec repeat (, (A $k $_) (phase $kp $phase) ((phase $phase) $p0 $t0))
              (, (exec ($k $kp) $p0 $t0)))
-    "#;
+    "#);
     let mut arr: Vec<_> = (0..elements).map(|i| { let mut hs = std::hash::DefaultHasher::new(); i.hash(&mut hs); base64::engine::general_purpose::STANDARD_NO_PAD.encode((hs.finish() as u32).to_be_bytes()) }).collect();
     let mut ARRAY: String = (0..elements).map(|x| format!("(A {x} {})\n", arr[x])).collect();
     // println!("array {ARRAY}");
@@ -3837,9 +3969,16 @@ fn bench_sink_odd_even_sort(elements: usize) {
     s.add_all_sexpr(PARITY.as_bytes()).unwrap();
     arr.sort();
     let arr_ptr = &arr;
-    let mut ORDER: String = (0..elements).flat_map(|x| (0..x).map(move |y| format!("(lt {} {})\n", arr_ptr[y], arr_ptr[x]))).collect();
-    s.add_all_sexpr(ORDER.as_bytes()).unwrap();
-    s.add_all_sexpr(SPACE_EXPRS.as_bytes()).unwrap();
+    let t_load = Instant::now();
+    if order == OddEvenOrder::CmpSource {
+        let mut ELEMS: String = arr.iter().map(|x| format!("(elem {x})\n")).collect();
+        s.add_all_sexpr(ELEMS.as_bytes()).unwrap();
+    } else {
+        let mut ORDER: String = (0..elements).flat_map(|x| (0..x).map(move |y| format!("(lt {} {})\n", arr_ptr[y], arr_ptr[x]))).collect();
+        s.add_all_sexpr(ORDER.as_bytes()).unwrap();
+    }
+    s.add_all_sexpr(space_exprs.as_bytes()).unwrap();
+    println!("order loaded in {} ms, size {}", t_load.elapsed().as_millis(), s.btm.val_count());
 
     let mut t0 = Instant::now();
     let steps = s.metta_calculus(1000000000000000);
@@ -5128,6 +5267,143 @@ fn bench_transitive_no_unify(nnodes: usize, nedges: usize) {
     // trans 19917429 detected trans 8716
 }
 
+
+/// Counts cliques in a graph whose edges are stored in both directions, by asking for the nodes
+/// of a clique in ascending order with the `<` source.  For comparison, the same graph is also
+/// stored the way [bench_clique_no_unify] does, with every edge already pointing from the lower
+/// to the higher node, and queried with and without sources
+fn bench_clique_node_order(nnodes: usize, nedges: usize, max_clique: usize) {
+    fn clique_vars(k: usize) -> String {
+        (0..k).map(|i| format!(" $x{}", i)).collect()
+    }
+    fn edge_pairs(k: usize) -> impl Iterator<Item=(usize, usize)> {
+        (1..k).flat_map(|j| (0..j).map(move |i| (i, j)))
+    }
+    /// One pattern per edge of the clique
+    fn query_plain(k: usize) -> String {
+        format!("(exec 0 (,{}) (, ({k}-clique{})))",
+            edge_pairs(k).map(|(i, j)| format!(" (edge $x{i} $x{j})")).collect::<String>(), clique_vars(k))
+    }
+    /// The same, as sources
+    fn query_sources(k: usize) -> String {
+        format!("(exec 0 (I{}) (, ({k}-clique{})))",
+            edge_pairs(k).map(|(i, j)| format!(" (BTM (edge $x{i} $x{j}))")).collect::<String>(), clique_vars(k))
+    }
+    /// The same, with each node required to sort after the one before it
+    fn query_node_order(k: usize) -> String {
+        let mut sources = String::new();
+        for j in 1..k {
+            for i in 0..j {
+                sources.push_str(&format!(" (BTM (edge $x{i} $x{j}))"));
+            }
+            sources.push_str(&format!(" (< (node $x{}) (node $x{j}))", j - 1));
+        }
+        format!("(exec 0 (I{sources}) (, ({k}-clique{})))", clique_vars(k))
+    }
+
+    use rand::{rngs::StdRng, SeedableRng, Rng};
+    let mut rng = StdRng::from_seed([0; 32]);
+    let mut edges: HashSet<(usize, usize)> = HashSet::new();
+    while edges.len() < nedges {
+        let i = rng.random_range(0..nnodes);
+        let j = rng.random_range(0..nnodes);
+        if i == j { continue }
+        edges.insert((i.min(j), i.max(j)));
+    }
+    let ascending: String = edges.iter().map(|(i, j)| format!("(edge {i} {j})\n")).collect();
+    let both_ways: String = edges.iter().map(|(i, j)| format!("(edge {i} {j})\n(edge {j} {i})\n")).collect();
+    let nodes: String = (0..nnodes).map(|i| format!("(node {i})\n")).collect();
+    println!("constructed {} nodes {} edges", nnodes, nedges);
+
+    let run = |name: &str, data: &[&str], query: fn(usize) -> String| -> Vec<usize> {
+        let mut s = Space::new();
+        for d in data {
+            s.add_all_sexpr(d.as_bytes()).unwrap();
+        }
+        (3..(max_clique + 1)).map(|k| {
+            let t0 = Instant::now();
+            let query = query(k);
+            s.add_sexpr(query.as_bytes(), expr!(s, "$"), expr!(s, "_1"));
+            s.metta_calculus(1);
+            let nkcliques: usize = s.btm.read_zipper_at_path([item_byte(Tag::Arity((k+1) as _))]).val_count();
+            println!("{name}: found {nkcliques} {k}-cliques in {} µs", t0.elapsed().as_micros());
+            nkcliques
+        }).collect()
+    };
+    let plain = run("ascending edges, patterns", &[&ascending], query_plain);
+    let sources = run("ascending edges, sources", &[&ascending], query_sources);
+    let node_order = run("edges both ways, < source", &[&both_ways, &nodes], query_node_order);
+    assert_eq!(plain, sources);
+    assert_eq!(plain, node_order);
+}
+
+/// How the comparison sources scale: with the number of expressions they relate, with what else
+/// is in the space, and with the size of the space when only single pairs are asked for.
+/// Matches are counted without doing anything with them
+fn bench_cmp_source_scaling() {
+    use std::collections::HashMap;
+    fn count(s: &Space, pat: mork_expr::Expr) -> (usize, f64) {
+        let t0 = Instant::now();
+        let mut matches = 0usize;
+        Space::query_multi_i(false, &mut HashMap::new(), &mut HashMap::new(), &s.btm, pat, |_, _| { matches += 1; true });
+        (matches, t0.elapsed().as_secs_f64())
+    }
+    fn vals(s: &mut Space, n: usize) {
+        s.add_all_sexpr((0..n).map(|i| format!("(VAL {i})\n")).collect::<String>().as_bytes()).unwrap();
+    }
+    let report = |what: &str, n: usize, (matches, secs): (usize, f64)| {
+        println!("{what:<34} n={n:<8} matches={matches:<10} {:>9.2} ms {:>8.1} ns/match", secs * 1e3, secs * 1e9 / matches.max(1) as f64);
+    };
+
+    println!("-- every pair of n values");
+    for n in [500, 1000, 2000, 4000] {
+        let mut s = Space::new();
+        vals(&mut s, n);
+        report("(< (VAL $x) (VAL $y))", n, count(&s, expr!(s, "[2] I [3] < [2] VAL $ [2] VAL $")));
+        report("(>= (VAL $x) (VAL $y))", n, count(&s, expr!(s, "[2] I [3] >= [2] VAL $ [2] VAL $")));
+        report("(!= (VAL $x) (VAL $y))", n, count(&s, expr!(s, "[2] I [3] != [2] VAL $ [2] VAL $")));
+    }
+
+    println!("-- every pair of n values, as lt facts");
+    for n in [500, 1000, 2000] {
+        let mut s = Space::new();
+        s.add_all_sexpr((0..n).flat_map(|i| (0..i).map(move |j| format!("(lt {j} {i})\n"))).collect::<String>().as_bytes()).unwrap();
+        report("(BTM (lt $x $y))", n, count(&s, expr!(s, "[2] I [2] BTM [3] lt $ $")));
+        let t0 = Instant::now();
+        let mut matches = 0usize;
+        Space::query_multi(&s.btm, expr!(s, "[2] , [3] lt $ $"), |_, _| { matches += 1; true });
+        report("(, (lt $x $y))", n, (matches, t0.elapsed().as_secs_f64()));
+    }
+
+    println!("-- every pair of n values, in a space with 500000 other expressions");
+    for n in [500, 1000, 2000] {
+        let mut s = Space::new();
+        vals(&mut s, n);
+        s.add_all_sexpr((0..500_000).map(|i| format!("(noise {i} {})\n", i % 977)).collect::<String>().as_bytes()).unwrap();
+        report("(< (VAL $x) (VAL $y))", n, count(&s, expr!(s, "[2] I [3] < [2] VAL $ [2] VAL $")));
+    }
+
+    println!("-- the values above one value out of n");
+    for n in [1_000, 10_000, 100_000, 1_000_000] {
+        let mut s = Space::new();
+        vals(&mut s, n);
+        s.add_all_sexpr(format!("(from {})", n / 2).as_bytes()).unwrap();
+        report("(BTM (from $x)) (< (VAL $x) (VAL $y))", n, count(&s, expr!(s, "[3] I [2] BTM [2] from $ [3] < [2] VAL _1 [2] VAL $")));
+    }
+
+    println!("-- 20000 single pairs out of n values");
+    for n in [1_000, 10_000, 100_000, 1_000_000] {
+        use rand::{rngs::StdRng, SeedableRng, Rng};
+        let mut rng = StdRng::from_seed([0; 32]);
+        let mut s = Space::new();
+        vals(&mut s, n);
+        let pairs: HashSet<(usize, usize)> = (0..20_000).map(|_| (rng.random_range(0..n), rng.random_range(0..n))).collect();
+        s.add_all_sexpr(pairs.iter().map(|(i, j)| format!("(pair {i} {j})\n")).collect::<String>().as_bytes()).unwrap();
+        let (_, base) = count(&s, expr!(s, "[2] I [2] BTM [3] pair $ $"));
+        let (matches, secs) = count(&s, expr!(s, "[3] I [2] BTM [3] pair $ $ [3] < [2] VAL _1 [2] VAL _2"));
+        println!("{:<34} n={n:<8} matches={matches:<10} {:>9.2} ms {:>8.1} ns/check ({} checks)", "(BTM (pair $x $y)) (< ..)", secs * 1e3, (secs - base) * 1e9 / pairs.len() as f64, pairs.len());
+    }
+}
 
 fn bench_clique_no_unify(nnodes: usize, nedges: usize, max_clique: usize) {
     fn binom_as_f64(n: u64, k: u64) -> f64 {
@@ -6705,7 +6981,11 @@ fn main() {
                     "process_calculus" => { process_calculus_bench(1000, 200, 200); }
                     "exponential" => { exponential(32); }
                     "exponential_fringe" => { exponential_fringe(15); }
-                    "odd_even_sort" => { bench_sink_odd_even_sort(2000); }
+                    "odd_even_sort" => { bench_sink_odd_even_sort(2000, OddEvenOrder::LtFacts); }
+                    "odd_even_sort_lt_source" => { bench_sink_odd_even_sort(2000, OddEvenOrder::LtFactsSource); }
+                    "odd_even_sort_cmp_source" => { bench_sink_odd_even_sort(2000, OddEvenOrder::CmpSource); }
+                    "clique_node_order" => { bench_clique_node_order(200, 3600, 4); }
+                    "cmp_source_scaling" => { bench_cmp_source_scaling(); }
                     "trie_move" => { bench_trie_move(); }
                     "logic_query" => { bench_logic_query() }
                     "logic_query_act" => { bench_logic_query_act() }
@@ -6764,10 +7044,14 @@ fn main() {
             source_cmp_eq();
             source_cmp_eq_var_constraint();
             source_cmp_ne();
+            source_cmp_order();
+            source_cmp_order_join();
+            source_cmp_order_disjoin();
 
             sink_two_bipolar_equal_crossed();
             sink_two_positive_equal_crossed();
             sink_odd_even_sort();
+            sink_odd_even_sort_cmp_source();
             sink_add_remove();
             sink_add_remove_var();
             sink_in_place_move();

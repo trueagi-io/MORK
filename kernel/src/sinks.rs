@@ -1091,16 +1091,24 @@ impl<Reduction : FloatReduction> Sink for FloatReductionSink<Reduction> {
 
 // (pure (result $x) $x (f32_from_string 0.2))
 #[cfg(feature = "grounding")]
-pub struct PureSink { e: Expr, unique: PathMap<()>, scope: EvalScope, ignores_result: bool }
+pub struct PureSink { e: Expr, unique: PathMap<()>, scope: EvalScope, ignores_result: Option<bool> }
 impl PureSink {
     /// Where the pattern starts in `(pure <template> <pattern> <call>)`.
     fn pattern_at(e: Expr) -> usize { 6 + Expr { ptr: unsafe { e.ptr.add(6) } }.span().len() }
+    /// Whether the pattern is a `$` that the call does not use. It accepts any result, so the
+    /// call does not matter. If the call does use it, the result can still contain it and fail.
+    fn ignores_result(pattern: ExprEnv, call: ExprEnv) -> bool {
+        let pattern_tag = unsafe { byte_item(*pattern.subsexpr().ptr) };
+        pattern_tag == Tag::NewVar && !call.subsexpr().any_tag(|t| t == Tag::VarRef(pattern.v))
+    }
 }
 impl Sink for PureSink {
     fn new(e: Expr) -> Self {
         let mut scope = EvalScope::new();
         pure::register(&mut scope);
-        let ignores_result = unsafe { byte_item(*e.ptr.add(Self::pattern_at(e))) } == Tag::NewVar;
+        // Only a row numbers its own variables, so for a written `$` the first row decides.
+        let written_var = unsafe { byte_item(*e.ptr.add(Self::pattern_at(e))) } == Tag::NewVar;
+        let ignores_result = if written_var { None } else { Some(false) };
         PureSink { e, unique: PathMap::new(), scope, ignores_result }
     }
     fn request(&self) ->  impl Iterator<Item=WriteResourceRequest> {
@@ -1110,10 +1118,14 @@ impl Sink for PureSink {
     }
     fn sink<'w, 'a, 'k, It : Iterator<Item=WriteResource<'w, 'a, 'k>>>(&mut self, _it: It, path: &[u8]) where 'a : 'w, 'k : 'w {
         trace!(target: "sink", "pure registering '{}'", serialize(path));
-        // Nothing can refer to the result of a `$` pattern, so its call need not be kept.
-        let kept = if self.ignores_result {
-            Self::pattern_at(Expr { ptr: path.as_ptr().cast_mut() }) + 1
-        } else { path.len() };
+        let row = Expr { ptr: path.as_ptr().cast_mut() };
+        let ignores_result = *self.ignores_result.get_or_insert_with(|| {
+            let mut args = vec![];
+            ExprEnv::new(0, row).args(&mut args);
+            Self::ignores_result(args[2], args[3])
+        });
+        // An ignored call need not be kept.
+        let kept = if ignores_result { Self::pattern_at(row) + 1 } else { path.len() };
         self.unique.insert(&path[..kept], ());
     }
     fn finalize<'w, 'a, 'k, It : Iterator<Item=WriteResource<'w, 'a, 'k>>>(&mut self, mut it: It) -> bool where 'a : 'w, 'k : 'w {
@@ -1123,7 +1135,7 @@ impl Sink for PureSink {
         trace!(target: "sink", "pure finalizing by reducing {} at '{}'", self.unique.val_count(), serialize(wz.origin_path()));
 
         let unique = mem::take(&mut self.unique);
-        let mut changed = false;
+        let (mut changed, mut head_emitted) = (false, false);
         let (mut head, mut buffer): (Vec<u8>, Vec<u8>) = (vec![], vec![]);
         let (mut args, mut stack, mut assignments) = (vec![], vec![], vec![]);
         let (mut pairs, mut trail, mut bindings) = (vec![], vec![], mork_expr::Bindings::new());
@@ -1131,8 +1143,8 @@ impl Sink for PureSink {
         while rz.to_next_val() {
             let row = Expr { ptr: rz.path().as_ptr().cast_mut() };
             // Rows with the same template and pattern are adjacent, so one split serves them all.
-            let same_head = !args.is_empty() && rz.path().starts_with(&head);
-            if !same_head {
+            if args.is_empty() || !rz.path().starts_with(&head) {
+                head_emitted = false;
                 args.clear();
                 ExprEnv::new(0, row).args(&mut args);
                 head.clear();
@@ -1142,13 +1154,13 @@ impl Sink for PureSink {
             let [_pure, template, pattern, call] = args[..] else { unreachable!() };
 
             buffer.clear();
-            if let Tag::NewVar = unsafe { byte_item(*pattern.subsexpr().ptr) } {
-                // `$` accepts any result and nothing can refer to it, so the call is not evaluated
-                // and every row with this head emits the same template.
-                if same_head { continue }
+            // The template does not use a variable that the pattern introduces, so with a `$`
+            // pattern every row with this head emits the same.
+            if head_emitted && unsafe { byte_item(*pattern.subsexpr().ptr) } == Tag::NewVar { continue }
+            if call.offset as usize == rz.path().len() || Self::ignores_result(pattern, call) {
                 buffer.extend_from_slice(unsafe { template.subsexpr().span().as_ref().unwrap() });
             } else {
-                let mut res = match self.scope.eval(ExprSource::new(call.subsexpr().ptr)) {
+                let mut res = match self.scope.eval_at(ExprSource::new(call.subsexpr().ptr), call.v) {
                     Ok(res) => { res }
                     Err(er) => { trace!(target: "pure", "err {}", er); continue }
                 };
@@ -1178,7 +1190,7 @@ impl Sink for PureSink {
             trace!(target: "sink", "pure emitting '{}'", serialize(&buffer[..]));
             wz.move_to_path(&buffer[root..]);
             wz.set_val(());
-            changed = true;
+            (changed, head_emitted) = (true, true);
         }
         changed
     }

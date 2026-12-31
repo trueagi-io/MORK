@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::ops::{Coroutine, CoroutineState};
-use mork_expr::{item_source, SourceItem};
+use mork_expr::{byte_item, item_byte, item_source, SourceItem};
 use eval_ffi::{EvalError, ExprSink, ExprSource, FuncPtr, Tag};
 use log::trace;
 
@@ -37,6 +37,56 @@ pub struct EvalScope {
     /// These are used to create ExprSinks for stack frames.
     /// This avoids repeated allocations during evaluation.
     alloc_pool: Vec<Vec<u8>>,
+    /// How many `NewVar`s were read from `expr`.
+    introduced: u8,
+    /// The number of each `NewVar` in the sinks of `stack`, in order. Only kept when evaluating
+    /// again because a function dropped some, see [`EvalScope::eval_at`].
+    intros: Option<Vec<u8>>,
+}
+
+/// Where the `NewVar`s are in a sequence of encoded expressions.
+fn new_vars(exprs: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    let mut next = 0;
+    std::iter::from_fn(move || {
+        while next < exprs.len() {
+            let at = next;
+            next += 1;
+            match byte_item(exprs[at]) {
+                Tag::NewVar => return Some(at),
+                Tag::SymbolSize(s) => next += s as usize,
+                Tag::VarRef(_) | Tag::Arity(_) => {}
+            }
+        }
+        None
+    })
+}
+
+/// Replace the `NewVar`s in `exprs` by references to the variables `numbers` gives for them.
+fn number_new_vars(exprs: &mut [u8], numbers: impl Iterator<Item = u8>) {
+    let at: Vec<usize> = new_vars(exprs).collect();
+    for (at, n) in at.into_iter().zip(numbers) { exprs[at] = item_byte(Tag::VarRef(n)); }
+}
+
+/// Update `intros` after `func` turned `data`, the last sink on the stack, into `result`.
+#[cold]
+fn retain_intros(intros: &mut Vec<u8>, func: FuncPtr, data: &mut [u8], result: &[u8]) -> Result<(), EvalError> {
+    let own = intros.len() - new_vars(data).count();
+    let returned = new_vars(result).count();
+    if returned == 0 {
+        intros.truncate(own);
+    } else if returned != intros.len() - own {
+        // Some variables were dropped. Calling `func` on numbered ones tells which were kept.
+        number_new_vars(data, intros.drain(own..));
+        let mut numbered = ExprSink::new(Vec::with_capacity(result.len()));
+        let called = func(&mut ExprSource::new(data.as_ptr()), &mut numbered);
+        let numbered = numbered.finish();
+        called?;
+        intros.extend(new_vars(result).map(|at| {
+            let Tag::VarRef(n) = byte_item(numbered[at]) else { unreachable!() };
+            n
+        }));
+    }
+    Ok(())
 }
 
 macro_rules! alloc {
@@ -58,6 +108,8 @@ impl EvalScope {
             fns: hm,
             stack: Vec::new(),
             alloc_pool: Vec::new(),
+            introduced: 0,
+            intros: None,
             expr: ExprSource::new(core::ptr::null()),
         }
     }
@@ -78,8 +130,33 @@ impl EvalScope {
         self.alloc_pool.push(buf);
     }
     pub fn eval(&mut self, expr: ExprSource) -> Result<Vec<u8>, EvalError> {
+        self.eval_at(expr, 0)
+    }
+    /// [`eval`](Self::eval) for an `expr` that has `base` variables introduced ahead of it.
+    ///
+    /// The result keeps the numbering of `expr`. A `NewVar` is numbered by counting the ones
+    /// before it, which goes wrong if a function dropped one. The result then refers to all its
+    /// variables by `VarRef` instead, including those introduced in `expr`.
+    pub fn eval_at(&mut self, expr: ExprSource, base: u8) -> Result<Vec<u8>, EvalError> {
+        let start = expr.ptr;
+        let mut rv = self.run(expr)?;
+        if self.introduced != 0 {
+            let returned = new_vars(&rv).count();
+            if returned != 0 && returned != self.introduced as usize {
+                self.return_alloc(rv);
+                self.intros = Some(vec![]);
+                let again = self.run(ExprSource::new(start));
+                let intros = self.intros.take().unwrap();
+                rv = again?;
+                number_new_vars(&mut rv, intros.iter().map(|n| base + n));
+            }
+        }
+        Ok(rv)
+    }
+    fn run(&mut self, expr: ExprSource) -> Result<Vec<u8>, EvalError> {
         self.expr = expr;
         self.stack.clear();
+        self.introduced = 0;
         // self.alloc_pool.clear();
         let sink = ExprSink::new(self.get_alloc());
         self.stack.push(StackFrame { sink, rest: 1, func: nothing });
@@ -104,7 +181,13 @@ impl EvalScope {
                     let mut src = item_source(e);
                     let len = loop {
                         match std::pin::pin!(&mut src).resume(()) {
-                            CoroutineState::Yielded(i) => top_frame.sink.write(i)?,
+                            CoroutineState::Yielded(i) => {
+                                if let SourceItem::Tag(Tag::NewVar) = i {
+                                    if let Some(intros) = &mut self.intros { intros.push(self.introduced) }
+                                    self.introduced += 1;
+                                }
+                                top_frame.sink.write(i)?
+                            }
                             CoroutineState::Complete(len) => break len,
                         }
                     };
@@ -142,6 +225,9 @@ impl EvalScope {
                 let mut data = core::mem::take(&mut top_frame.sink).finish();
                 let offset = prev_frame.sink.as_ref().len();
                 (top_frame.func)(&mut ExprSource::new(data.as_ptr()), &mut prev_frame.sink)?;
+                if let Some(intros) = &mut self.intros {
+                    retain_intros(intros, top_frame.func, &mut data, &prev_frame.sink.as_ref()[offset..])?;
+                }
                 trace!(target: "eval", "{:?} ==> {:?}", mork_expr::serialize(&data[..]), mork_expr::serialize(&prev_frame.sink.as_ref()[offset..]));
                 let top = self.stack.pop().unwrap();
                 // return buffer to pool

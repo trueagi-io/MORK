@@ -998,17 +998,25 @@ impl Expr {
 
     /// Returns `true` if an [`Expr`] has no vars or refs
     pub fn is_ground(self)->bool {
+        !self.any_tag(|t| matches!(t, Tag::NewVar | Tag::VarRef(_)))
+    }
+
+    /// Returns `true` if some tag of an [`Expr`] satisfies `found`, stopping at the first one
+    #[inline]
+    pub fn any_tag(self, mut found: impl FnMut(Tag) -> bool) -> bool {
         let (mut ptr, mut pending) = (self.ptr, 1usize);
         while pending > 0 {
-            let size = match unsafe { byte_item(*ptr) } {
-                Tag::NewVar | Tag::VarRef(_) => { return false }
+            let tag = unsafe { byte_item(*ptr) };
+            if found(tag) { return true }
+            let size = match tag {
                 Tag::SymbolSize(s) => { s as usize }
                 Tag::Arity(a) => { pending += a as usize; 0 }
+                Tag::NewVar | Tag::VarRef(_) => { 0 }
             };
             pending -= 1;
             ptr = unsafe { ptr.add(1 + size) };
         }
-        true
+        false
     }
 }
 

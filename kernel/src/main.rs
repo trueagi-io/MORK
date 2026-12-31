@@ -1427,6 +1427,15 @@ fn sink_pure_capture_keeps_variables() {
         ("ok ($x $y) (' ((f $y) (f $x)))", ""),
         // a bare capture of a variable the template only introduces later
         ("(R $r $z) $r (' (f $z))", "(R (f $a) $a)\n"),
+        // functions that drop an argument which introduces a variable
+        ("(R $r) $r (ifnz (u8_zeros) then (' $u) else (' ($b $b)))", "(R ($a $a))\n"),
+        ("(R $r) $r (ifnz (hash_expr (' $u)) then (' ($b $b)))", "(R ($a $a))\n"),
+        ("(R $r) $r (tuple (ifnz (u8_zeros) then (' $u) else x) (' ($b $b)))", "(R (x ($a $a)))\n"),
+        ("(R $x $r) $r (tuple (' $a) (ifnz (u8_zeros) then (' $u) else (' ($b $x $b))) (' ($a $c $c)))",
+         "(R $a ($b ($c $a $c) ($b $d $d)))\n"),
+        // a pattern variable that the call uses
+        ("ok $r (' $r)", "ok\n"),
+        ("ok $r (reverse_symbol $r)", ""),
     ] {
         let mut s = Space::new();
         s.add_all_sexpr(format!("(exec 0 (,) (O (pure {pure})))").as_bytes()).unwrap();
@@ -1436,6 +1445,37 @@ fn sink_pure_capture_keeps_variables() {
         s.dump_all_sexpr(&mut v).unwrap();
         assert_eq!(String::from_utf8(v).unwrap(), expected, "(pure {pure})");
     }
+}
+
+fn sink_pure_guard_uses_the_result() {
+    let mut s = Space::new();
+
+    const SPACE_EXPRS: &str = r#"
+; The selected pair has the same variable in both positions. It cannot match 1 and 2.
+(exec 0 (,) (O (pure fail-repeated (1 2)
+  (ifnz (u8_zeros) then (' $unused) else (' ($z $z))))))
+(exec 1 (,) (O (pure pass-repeated (1 1)
+  (ifnz (u8_zeros) then (' $unused) else (' ($z $z))))))
+; Removing the unused variable from the other branch must leave the rejection unchanged.
+(exec 2 (,) (O (pure control-repeated (1 2)
+  (ifnz (u8_zeros) then unused else (' ($z $z))))))
+
+; The equation $r = (f $r) has no finite solution, even if the template is constant.
+(exec 3 (,) (O (pure fail-cycle $r (' (f $r)))))
+(exec 4 (,) (O (pure pass-acyclic $r (' (f a)))))
+; Wrapping both sides in a singleton tuple must preserve rejection.
+(exec 5 (,) (O (pure control-cycle ($r) (' ((f $r))))))
+    "#;
+
+    s.add_all_sexpr(SPACE_EXPRS.as_bytes()).unwrap();
+    s.metta_calculus(1000000000000000);
+
+    let mut v = vec![];
+    s.dump_all_sexpr(&mut v).unwrap();
+    let res = String::from_utf8(v).unwrap();
+    let mut lines: Vec<&str> = res.lines().collect();
+    lines.sort();
+    assert_eq!(lines, ["pass-acyclic", "pass-repeated"]);
 }
 
 fn sink_pure_patterns_sharing_a_template() {
@@ -1470,6 +1510,8 @@ fn sink_pure_rows_sharing_a_template_and_pattern() {
         ("(R $a $b) ($a $b) (tuple $n (' ($q $n $q)))", "(R 12 ($a 12 $a))\n(R 13 ($a 13 $a))\n(R 14 ($a 14 $a))\n"),
         ("(R x) $ (reverse_symbol $n)", "(R x)\n"),
         ("(R x) $v (reverse_symbol $n)", "(R x)\n"),
+        ("(R x) $r (tuple $r (' (f $n)))", ""),
+        ("(R x) $r (' (f $n $r))", ""),
     ] {
         let mut s = Space::new();
         s.add_all_sexpr(format!("(N 12 $x) (N 13 $x) (N 14 $x) (exec 0 (, (N $n $v)) (O (pure {pure})))").as_bytes()).unwrap();
@@ -6760,6 +6802,7 @@ fn main() {
             sink_pure_symbol_guard();
             sink_pure_compound_multiplicity();
             sink_pure_capture_keeps_variables();
+            sink_pure_guard_uses_the_result();
             sink_pure_patterns_sharing_a_template();
             sink_pure_rows_sharing_a_template_and_pattern();
             sink_bass64url_ident();

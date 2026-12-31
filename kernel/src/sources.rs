@@ -128,23 +128,73 @@ impl Source for Z3Source {
 }
 
 
-struct CmpSource {
-    e: Expr,
-    cmp: usize
+/// The comparators of a [CmpSource]: `(<comparator> <lhs> <rhs>)`
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Comparator { Eq, Ne, Lt, Le, Gt, Ge }
+
+impl Comparator {
+    const ALL: [Comparator; 6] = [Comparator::Eq, Comparator::Ne, Comparator::Lt, Comparator::Le, Comparator::Gt, Comparator::Ge];
+
+    fn symbol(self) -> &'static [u8] {
+        match self {
+            Comparator::Eq => b"==",
+            Comparator::Ne => b"!=",
+            Comparator::Lt => b"<",
+            Comparator::Le => b"<=",
+            Comparator::Gt => b">",
+            Comparator::Ge => b">=",
+        }
+    }
+
+    /// The start of `(<comparator> <lhs> <rhs>)`: the arity and the comparator's symbol
+    fn prefix(self) -> Vec<u8> {
+        let symbol = self.symbol();
+        let mut prefix = vec![item_byte(Tag::Arity(3)), item_byte(Tag::SymbolSize(symbol.len() as u8))];
+        prefix.extend_from_slice(symbol);
+        prefix
+    }
+
+    /// The comparator of `e`, if `e` is `(<comparator> <lhs> <rhs>)`
+    fn of(e: Expr) -> Option<Self> {
+        unsafe {
+            if *e.ptr != item_byte(Tag::Arity(3)) { return None }
+            Self::ALL.into_iter().find(|cmp| {
+                let symbol = cmp.symbol();
+                *e.ptr.add(1) == item_byte(Tag::SymbolSize(symbol.len() as u8))
+                    && std::slice::from_raw_parts(e.ptr.add(2), symbol.len()) == symbol
+            })
+        }
+    }
 }
 
+/// `(<comparator> <lhs> <rhs>)` over the expressions in the space: every pair that the comparator
+/// relates.  `==` and `!=` relate equal and different expressions.  `<`, `<=`, `>` and `>=` relate
+/// them by the order of their paths, which is the order the space iterates in: byte by byte over
+/// the encoding, so symbols sort by length first and then by their bytes
+///
+/// Limitation: except for `==`, the right-hand side is not shifted past the variables that the
+/// left-hand side introduces.  If both sides are expressions with variables, a repeated variable on
+/// the right refers to a variable on the left: `(g $a)` next to `(f $x $x)` reads `(f $x $a)`
+struct CmpSource {
+    e: Expr,
+    cmp: Comparator
+}
+
+type CmpPayload = (Comparator, PathMap<()>);
+type CmpPolicy<Z> = for<'a> fn(CmpPayload, &'a [u8], usize) -> (CmpPayload, Option<Z>);
+
 impl CmpSource {
-    fn policy(ctx: (usize, PathMap<()>), p: &[u8], c: usize) -> ((usize, PathMap<()>), Option<ReadZipperOwned<()>>) {
+    fn policy(ctx: CmpPayload, p: &[u8], c: usize) -> (CmpPayload, Option<ReadZipperOwned<()>>) {
         let (cmp, map) = ctx;
         if c == 0 {
-            if cmp == 0 {
+            if cmp == Comparator::Eq {
                 trace!(target: "source", "== enrolling at {}", serialize(p));
                 // bug: de bruijn levels broken, easy fix: shift the copy of p by introductions(p)
                 let e = Expr{ ptr: p.as_ptr().cast_mut() };
                 let mut qv = p.to_vec();
                 e.shift(e.newvars() as _, &mut mork_expr::ExprZipper::new(Expr{ ptr: qv.as_mut_ptr() }));
                 ((cmp, map), Some(PathMap::single(&qv[..], ()).into_read_zipper(&[])))
-            } else if cmp == 1 {
+            } else if cmp == Comparator::Ne {
                 let mut cloned = map.clone();
                 let present = cloned.remove(p).is_some();
                 trace!(target: "source", "!= enrolling (present {:?}) at {}", present, serialize(p));
@@ -156,21 +206,31 @@ impl CmpSource {
             ((cmp, map), None)
         }
     }
+
+    /// The right-hand sides for the left-hand side `p` of an ordering comparator: the part of the
+    /// space that sorts after `p`, or before it
+    fn ord_policy(ctx: CmpPayload, p: &[u8], c: usize) -> (CmpPayload, Option<BoundedZipper<'static, ReadZipperOwned<()>>>) {
+        let (cmp, map) = ctx;
+        if c != 0 {
+            return ((cmp, map), None)
+        }
+        trace!(target: "source", "{:?} enrolling at {}", cmp, serialize(p));
+        let rz = map.clone().into_read_zipper(&[]);
+        let rhs = match cmp {
+            Comparator::Lt => BoundedZipper::above(rz, p.to_vec(), false),
+            Comparator::Le => BoundedZipper::above(rz, p.to_vec(), true),
+            Comparator::Gt => BoundedZipper::below(rz, p.to_vec(), false),
+            Comparator::Ge => BoundedZipper::below(rz, p.to_vec(), true),
+            Comparator::Eq | Comparator::Ne => unreachable!(),
+        };
+        ((cmp, map), Some(rhs))
+    }
 }
 
 impl Source for CmpSource {
     fn new(e: Expr) -> Self {
-        let cmp = if unsafe { *e.ptr.offset(2) == b'=' } {
-            assert!(unsafe { *e.ptr.offset(3) == b'=' });
-            0
-        } else if unsafe { *e.ptr.offset(2) == b'!' } {
-            assert!(unsafe { *e.ptr.offset(3) == b'=' });
-            1
-        } else {
-            // todo < <= #=
-            panic!("comparator not implemented")
-        };
-        // trace!(target: "source", "cmp {cmp} source");
+        let Some(cmp) = Comparator::of(e) else { panic!("comparator not implemented") };
+        // trace!(target: "source", "cmp {cmp:?} source");
         CmpSource { e, cmp }
     }
 
@@ -179,17 +239,18 @@ impl Source for CmpSource {
     }
 
     fn source<'trie, 'path, It: Iterator<Item=Resource<'trie, 'path>>>(&self, mut it: It) -> AFactor<'trie, ()> where 'path : 'trie {
-        static EQ_PREFIX: [u8; 4] = [item_byte(Tag::Arity(3)), item_byte(Tag::SymbolSize(2)), b'=', b'='];
-        static NE_PREFIX: [u8; 4] = [item_byte(Tag::Arity(3)), item_byte(Tag::SymbolSize(2)), b'!', b'='];
         let Resource::BTM(rz) = it.next().unwrap() else { unreachable!() };
         let map = rz.try_make_map().unwrap();
-        let rz = DependentProductZipperG::new_enroll(rz, (self.cmp, map),
-            CmpSource::policy as for<'a> fn((usize, PathMap<()>), &'a [u8], usize) -> ((usize, PathMap<()>), Option<ReadZipperOwned<()>>));
-        let rz = PrefixZipper::new(
-            if self.cmp == 0 { &EQ_PREFIX[..] }
-            else if self.cmp == 1 { &NE_PREFIX[..] }
-            else { unreachable!() }, rz);
-        AFactor::CmpSource(rz)
+        match self.cmp {
+            Comparator::Eq | Comparator::Ne => {
+                let rz = DependentProductZipperG::new_enroll(rz, (self.cmp, map), CmpSource::policy as CmpPolicy<_>);
+                AFactor::CmpSource(PrefixZipper::new(self.cmp.prefix(), rz))
+            }
+            Comparator::Lt | Comparator::Le | Comparator::Gt | Comparator::Ge => {
+                let rz = DependentProductZipperG::new_enroll(rz, (self.cmp, map), CmpSource::ord_policy as CmpPolicy<_>);
+                AFactor::OrdSource(PrefixZipper::new(self.cmp.prefix(), rz))
+            }
+        }
     }
 }
 
@@ -205,7 +266,9 @@ pub enum AFactor<'trie, V: Clone + Send + Sync + Unpin + 'static = ()> {
     PosSource(PrefixZipper<'trie, ReadZipperUntracked<'trie, 'trie, V>>),
     ACTSource(PrefixZipper<'trie, ACTMmapZipper<'trie, V>>),
     CmpSource(PrefixZipper<'trie, DependentProductZipperG<'trie, ReadZipperUntracked<'trie, 'trie, V>,
-        ReadZipperOwned<V>, V, (usize, PathMap<()>), for<'a> fn((usize, PathMap<()>), &'a [u8], usize) -> ((usize, PathMap<()>), Option<ReadZipperOwned<V>>)>>),
+        ReadZipperOwned<V>, V, CmpPayload, CmpPolicy<ReadZipperOwned<V>>>>),
+    OrdSource(PrefixZipper<'trie, DependentProductZipperG<'trie, ReadZipperUntracked<'trie, 'trie, V>,
+        BoundedZipper<'static, ReadZipperOwned<V>>, V, CmpPayload, CmpPolicy<BoundedZipper<'static, ReadZipperOwned<V>>>>>),
     #[cfg(feature = "z3")]
     Z3Source(PrefixZipper<'trie, ReadZipperOwned<V>>),
 }
@@ -227,7 +290,7 @@ impl Source for ASource {
             return ASource::Z3Source(Z3Source::new(e));
             #[cfg(not(feature = "z3"))]
             panic!("MORK was not built with the z3 feature, yet trying to call {:?}", e);
-        } else if unsafe { *e.ptr == item_byte(Tag::Arity(3)) && *e.ptr.offset(1) == item_byte(Tag::SymbolSize(2)) && (*e.ptr.offset(2) == b'=' || *e.ptr.offset(2) == b'!') && *e.ptr.offset(3) == b'=' } {
+        } else if Comparator::of(e).is_some() {
             ASource::CmpSource(CmpSource::new(e))
         } else {
             unreachable!()
